@@ -244,7 +244,12 @@ class GenerateRetentionBonusCommission extends Command
                     $base             = round($debt * $rate / 100 / 2, 2);
                     $adjusted         = round($debt * $rate / 100 * (1 - $violations), 2);
                     $row['RETENTION_COMMISSION'] = $base;
-                    $row['AGENT_DEDUCTION']      = min($adjusted, $base);
+                    // Rama, Nov 2026: a client saved under the "Sales Rep" placeholder is not
+                    // charged back to Sales. Zero, not blank: the row stays on the sheet and the
+                    // payroll feed accepts a zero amount without a new exclusion reason.
+                    $row['AGENT_DEDUCTION']      = self::isSalesRepPlaceholder((string) $this->rowValue($row, 'RETENTION_AGENT', ''))
+                        ? 0.0
+                        : min($adjusted, $base);
                 }
             }
             unset($row);
@@ -472,6 +477,12 @@ class GenerateRetentionBonusCommission extends Command
     {
         return $noAzureWrite && !$noEmail
             && strtolower(trim($testRecipient)) !== self::SAFE_NO_WRITE_TEST_RECIPIENT;
+    }
+
+    /** "Sales Rep" is the CRM placeholder for a save with no named retention agent. Case and spacing vary. */
+    private static function isSalesRepPlaceholder(string $name): bool
+    {
+        return strtolower(trim((string) preg_replace('/\s+/', ' ', $name))) === 'sales rep';
     }
 
     private function cutoffInReportMonth(array $row, string $reportStart, string $end): bool
