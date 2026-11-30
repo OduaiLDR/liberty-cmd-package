@@ -2,9 +2,13 @@
 
 namespace Cmd\Reports\Tests\Unit\Invoices;
 
+use Cmd\Reports\Console\Commands\GenerateLendingTowerInvoices\LdrInvoiceWindow;
 use Cmd\Reports\Invoices\InvoiceRegistry;
 use Cmd\Reports\Invoices\InvoiceRegistryGate;
+use Cmd\Reports\Services\DBConnector;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
+use RuntimeException;
 
 final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
 {
@@ -28,6 +32,48 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
     private function gate(): InvoiceRegistryGate
     {
         return new InvoiceRegistryGate(new InvoiceRegistry($this->store), function (string $m): void { $this->alerts[] = $m; });
+    }
+
+    public function test_preliminary_sends_once_without_marking_the_final_invoice_sent(): void
+    {
+        $command = $this->command();
+        $period = $this->call($command, 'periodDetails', ['2026-11-01', '2026-12-01']);
+        $invoice = $this->call($command, 'summarizeLdr', [[
+            ['LLG_ID' => '0001', 'Debt_Basis' => '10000.00'],
+        ], [], '2026-11-01', '2026-12-01']) + ['window' => LdrInvoiceWindow::forMonth('2026-11')];
+        $connector = (new ReflectionClass(DBConnector::class))->newInstanceWithoutConstructor();
+        $arguments = [['LDR' => $invoice], $period, $connector, '', '', true];
+
+        self::assertTrue($this->call($command, 'deliver', [...$arguments, true]));
+        $files = $this->disk()->allFiles();
+        sort($files);
+        self::assertSame([
+            'cmd/lending-tower-invoices/2026-11/preliminary/LT-LDR-2026-11 backup.xlsx',
+            'cmd/lending-tower-invoices/2026-11/preliminary/LT-LDR-2026-11.pdf',
+            'cmd/lending-tower-invoices/2026-11/preliminary/delivery.json',
+        ], $files);
+        $mail = $command->mail->sent[0];
+        self::assertSame(['Lending Tower Invoice - LDR'], $mail[1]);
+        self::assertSame('Lending Tower Invoice LT-LDR-2026-11 - November 2026', $mail[3]);
+        self::assertStringContainsString('Upon Receipt', $mail[4]);
+        self::assertStringNotContainsString('preliminary', strtolower($mail[4]));
+        self::assertSame(['LT-LDR-2026-11.pdf', 'LT-LDR-2026-11 backup.xlsx'], array_column($mail[5], 'name'));
+
+        try {
+            $this->call($command, 'deliver', [...$arguments, true]);
+            self::fail('The early attempt must block another early send.');
+        } catch (RuntimeException $exception) {
+            self::assertStringContainsString('An early attempt or final invoice is already recorded', $exception->getMessage());
+        }
+        self::assertCount(1, $command->mail->sent);
+
+        self::assertTrue($this->call($command, 'deliver', $arguments));
+        $finalMail = $command->mail->sent[1];
+        self::assertSame($mail[3], $finalMail[3]);
+        self::assertSame($mail[4], $finalMail[4]);
+        self::assertSame(array_column($mail[5], 'name'), array_column($finalMail[5], 'name'));
+        self::assertSame(array_column($mail[5], 'contentType'), array_column($finalMail[5], 'contentType'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-11/LT-LDR-2026-11.sent.json'));
     }
 
     public function test_switch_off_behaves_exactly_as_before(): void

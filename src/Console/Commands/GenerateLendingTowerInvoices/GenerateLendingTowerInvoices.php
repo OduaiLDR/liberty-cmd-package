@@ -46,6 +46,7 @@ class GenerateLendingTowerInvoices extends Command
                             {--send-to-me : Send only to oduai@libertydebtrelief.com with normal invoice wording and no CC or BCC}
                             {--review-terms : Use separate company-to-company review numbers; only for private or saved previews}
                             {--test-to= : Email the invoices only to this address, from the normal report sender, marked TEST}
+                            {--send-preliminary : Send one standard invoice early to live recipients before the final issue date}
                             {--replace-initial-ldr-invoice : Once only, replace the October 2026 LDR invoice if its receipt predates the fourth-day cutoff policy}
                             {--allow-early-ldr : Explicitly authorize an October 2026 LDR-only forced early send, preserving the scheduled fifth-day correction}
                             {--force : Send even if this invoice number was already sent}';
@@ -259,11 +260,18 @@ class GenerateLendingTowerInvoices extends Command
         try {
             [$start, $end, $label] = $this->resolvePeriod((string) $this->option('month'));
             $companies = $this->resolveCompanies((string) $this->option('company'));
+            $preliminary = (bool) $this->option('send-preliminary');
+            $period = $this->periodDetails($start, $end);
+            $today = (new DateTimeImmutable('now', new DateTimeZone(self::TIMEZONE)))->format('Y-m-d');
+            if ($preliminary && (!$live || $companies !== ['LDR'] || $today < $start
+                || $today >= $this->invoiceDate('LDR', $period) || $this->option('force')
+                || $this->option('replace-initial-ldr-invoice'))) {
+                throw new RuntimeException('--send-preliminary requires live LDR delivery from the start of the billing month until the final issue date, without resend options.');
+            }
             if ($companies === []) {
                 $this->info('[SKIP] The separate Progress Law invoice is disabled. Its enrollments are billed on the LDR invoice on the fifth.');
                 return self::SUCCESS;
             }
-            $period = $this->periodDetails($start, $end);
             if ($this->option('allow-early-ldr') && (!$live || $companies !== ['LDR']
                 || $period['suffix'] !== LdrInvoiceWindow::FIRST_BILLING_MONTH || !$this->option('force'))) {
                 throw new RuntimeException('--allow-early-ldr requires normal live delivery, --company=LDR, --month=2026-10 and --force.');
@@ -271,8 +279,7 @@ class GenerateLendingTowerInvoices extends Command
 
             $this->info("Lending Tower invoices for {$label} ({$start} to {$period['last_day']}, " . self::TIMEZONE . ')');
 
-            $today = (new DateTimeImmutable('now', new DateTimeZone(self::TIMEZONE)))->format('Y-m-d');
-            if ($end > $today) {
+            if ($end > $today && !$preliminary) {
                 if ($live) {
                     $this->error("{$label} has not ended yet. Refusing to bill a partial month.");
 
@@ -283,7 +290,7 @@ class GenerateLendingTowerInvoices extends Command
 
             if (in_array('LDR', $companies, true)) {
                 $ldrDate = $this->invoiceDate('LDR', $period);
-                if ($today < $ldrDate && $live && !$this->option('allow-early-ldr')) {
+                if ($today < $ldrDate && $live && !$preliminary && !$this->option('allow-early-ldr')) {
                     if (in_array('PLAW', $companies, true)) {
                         $companies = ['PLAW'];
                         $this->warn("[SKIP] LDR is due on {$ldrDate}. Continuing with Progress Law only.");
@@ -292,7 +299,7 @@ class GenerateLendingTowerInvoices extends Command
                     }
                 }
                 if ($today < $ldrDate) {
-                    $this->warn($live && $this->option('allow-early-ldr')
+                    $this->warn($live && ($preliminary || $this->option('allow-early-ldr'))
                         ? "[WARN] Explicit early LDR send authorized. Figures are current; the {$ldrDate} scheduled correction remains due."
                         : "[WARN] LDR is a preview until {$ldrDate}; additional first payments may still clear.");
                 }
@@ -309,7 +316,7 @@ class GenerateLendingTowerInvoices extends Command
             }
 
             if (in_array('LDR', $companies, true)) {
-                $invoices['LDR'] = $this->ldrInvoice($azure, $start, $end);
+                $invoices['LDR'] = $this->ldrInvoice($azure, $start, $end, $preliminary);
                 $this->printLdr($invoices['LDR']);
             }
 
@@ -317,7 +324,8 @@ class GenerateLendingTowerInvoices extends Command
                 return self::SUCCESS;
             }
 
-            return $this->deliver($invoices, $period, $azure, $saveDir, $testTo, $live) ? self::SUCCESS : self::FAILURE;
+            return $this->deliver($invoices, $period, $azure, $saveDir, $testTo, $live, $preliminary)
+                ? self::SUCCESS : self::FAILURE;
         } catch (\Throwable $e) {
             $this->error('Lending Tower invoices failed: ' . $e->getMessage());
             Log::error('GenerateLendingTowerInvoices failed', ['exception' => $e]);
@@ -501,7 +509,7 @@ class GenerateLendingTowerInvoices extends Command
     // LDR
     // -------------------------------------------------------------------------
 
-    private function ldrInvoice(DBConnector $azure, string $start, string $end): array
+    private function ldrInvoice(DBConnector $azure, string $start, string $end, bool $preliminary): array
     {
         $window = LdrInvoiceWindow::forMonth(substr($start, 0, 7));
         if ($start < LdrInvoiceWindow::FIRST_BILLING_MONTH . '-01') {
@@ -515,16 +523,16 @@ class GenerateLendingTowerInvoices extends Command
             throw new RuntimeException('LDR enrollment query returned duplicate clients; invoice was not generated.');
         }
         [$deductions, $deductionBasisPoints] = $window['lookback_enabled']
-            ? $this->ldrLookback($azure, $window)
+            ? $this->ldrLookback($azure, $window, $preliminary)
             : [[], $this->ldrBasisPoints()];
 
         return $this->summarizeLdr($enrollments, $deductions, $start, $end, $deductionBasisPoints) + ['window' => $window];
     }
 
-    private function ldrLookback(DBConnector $azure, array $window): array
+    private function ldrLookback(DBConnector $azure, array $window, bool $preliminary): array
     {
         $today = (new DateTimeImmutable('now', new DateTimeZone(self::TIMEZONE)))->format('Y-m-d');
-        if ($today < $window['invoice_date']) {
+        if (!$preliminary && $today < $window['invoice_date']) {
             throw new RuntimeException('The LDR lookback cannot be finalized before ' . $window['invoice_date'] . '.');
         }
         [$population, $deductionBasisPoints] = $this->billedLdrPopulation($window['lookback_month']);
@@ -874,8 +882,16 @@ class GenerateLendingTowerInvoices extends Command
      *
      * @param  array<string, array<string, mixed>>  $invoices
      */
-    private function deliver(array $invoices, array $period, DBConnector $azure, string $saveDir, string $testTo, bool $live): bool
+    private function deliver(array $invoices, array $period, DBConnector $azure, string $saveDir, string $testTo, bool $live, bool $preliminary = false): bool
     {
+        $earlyFolder = null;
+        if ($preliminary) {
+            $earlyFolder = self::ARCHIVE_PREFIX . '/' . $period['suffix'] . '/preliminary';
+            $disk = Storage::disk('local');
+            if ($disk->exists($earlyFolder . '/delivery.json') || $disk->exists($this->sentMarker('LDR', $period))) {
+                throw new RuntimeException('An early attempt or final invoice is already recorded. Verify delivery before any retry.');
+            }
+        }
         $renderer = new InvoicePdf($this->pdfWorkDir());
         $logo = $this->logoDataUri();
         $allSent = true;
@@ -915,6 +931,12 @@ class GenerateLendingTowerInvoices extends Command
             if ($testTo !== '') {
                 $allSent = $this->sendTest($company, $document, $files, $period, $testTo) && $allSent;
             } elseif ($live) {
+                if ($registered !== null) {
+                    $registered['cents'] = (int) $invoice['total_cents'];
+                }
+                if ($earlyFolder !== null) {
+                    return $this->sendPreliminary($document, $files, $period, $azure, $earlyFolder, $registered);
+                }
                 $population = $company === 'LDR' ? [
                     'version' => 1,
                     'invoice_number' => $number,
@@ -924,8 +946,7 @@ class GenerateLendingTowerInvoices extends Command
                     'gross_basis_cents' => $invoice['gross_basis_cents'],
                     'enrollments' => $invoice['enrollments'],
                 ] : null;
-                $allSent = $this->sendLive($company, $document, $files, $period, $azure,
-                    $registered === null ? null : $registered + ['cents' => (int) $invoice['total_cents']], $population) && $allSent;
+                $allSent = $this->sendLive($company, $document, $files, $period, $azure, $registered, $population) && $allSent;
             }
         }
 
@@ -957,6 +978,53 @@ class GenerateLendingTowerInvoices extends Command
             : $this->error("[ERROR] Invoice email for {$document['number']} was not sent; see laravel.log for the Graph error.");
 
         return $sent;
+    }
+
+    /** @param array<string, string> $files */
+    private function sendPreliminary(array $document, array $files, array $period, DBConnector $azure, string $folder, ?array $registered): bool
+    {
+        $disk = Storage::disk('local');
+        $attempt = $folder . '/delivery.json';
+        $number = $document['number'];
+
+        // Use a separate attempt record so a retry cannot duplicate an ambiguous send or block the final invoice.
+        $receipt = ['number' => $number, 'status' => 'attempting', 'attempted_at' => (new DateTimeImmutable())->format(DATE_ATOM)];
+        foreach ($files as $filename => $bytes) {
+            if (!$disk->put($folder . '/' . $filename, $bytes)) {
+                throw new RuntimeException('Could not archive the early invoice before delivery.');
+            }
+        }
+        if (!$disk->put($attempt, json_encode($receipt, JSON_THROW_ON_ERROR))) {
+            throw new RuntimeException('Could not record the early invoice attempt before delivery.');
+        }
+
+        $sent = $this->mailer()->sendMailUsingTblReportsHtml(
+            $azure,
+            [self::REPORT_NAMES['LDR']],
+            [],
+            $this->subject('LDR', $document, $period),
+            $this->emailBody('LDR', $document, $period, null),
+            $this->attachments($files),
+            includeEnvExtras: false,
+            strictCompany: false,
+            fromAddress: $this->liveSender()
+        );
+        if (!$sent) {
+            if ($registered !== null) {
+                $this->recordRegistered($registered, 'issued', $files, $period, $registered['cents'], ['notes' => 'Early email delivery was not confirmed.']);
+            }
+            throw new RuntimeException('Preliminary invoice delivery was not confirmed. Check mailbox delivery before any retry.');
+        }
+        $receipt['status'] = 'sent';
+        if (!$disk->put($attempt, json_encode($receipt, JSON_THROW_ON_ERROR))) {
+            throw new RuntimeException('The preliminary email was accepted, but its receipt could not be updated. Verify delivery before any retry.');
+        }
+        if ($registered !== null) {
+            $this->recordRegistered($registered, 'sent', $files, $period, $registered['cents'], ['sentAt' => (new DateTimeImmutable())->format(DATE_ATOM)]);
+        }
+        $this->info("[SENT] {$number} ({$document['total_due']})");
+
+        return true;
     }
 
     /** @param array<string, string> $files */
