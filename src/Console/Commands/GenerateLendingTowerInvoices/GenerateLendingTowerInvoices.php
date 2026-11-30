@@ -19,7 +19,7 @@ use RuntimeException;
  * One monthly Lending Tower invoice to LDR, combining LDR and Progress Law.
  * The former Progress Law per-lead calculation is retained but no longer dispatched.
  *
- * LDR is billed on enrollments: 5% of the debt basis (Sold_Debt, else Debt_Amount) of both programs
+ * LDR is billed on enrollments: 7% of the debt basis (Sold_Debt, else Debt_Amount) of both programs
  * whose first scheduled payment is in the month and clears by the following fourth. Clients cancelled
  * through the fourth are excluded. Both programs have separate invoice lines and backup labels.
  * The first billing cohort is October 2026. Lookback stays at zero until February 2027,
@@ -50,14 +50,15 @@ class GenerateLendingTowerInvoices extends Command
                             {--allow-early-ldr : Explicitly authorize an October 2026 LDR-only forced early send, preserving the scheduled fifth-day correction}
                             {--force : Send even if this invoice number was already sent}';
 
-    protected $description = 'Generate one Lending Tower invoice to LDR for LDR and Progress Law enrollments at 5% less lookback.';
+    protected $description = 'Generate one Lending Tower invoice to LDR for LDR and Progress Law enrollments at 7% less lookback.';
 
     private const TIMEZONE = 'America/Los_Angeles';
 
     private const PLAW_RATE_PER_LEAD_CENTS = 30000;
 
-    /** 5%, in basis points so the fee stays in integer arithmetic. */
-    private const LDR_FEE_BASIS_POINTS = 500;
+    /** In basis points so the fee stays in integer arithmetic. */
+    private const LDR_FEE_BASIS_POINTS = 700;
+    private const LEGACY_LDR_FEE_BASIS_POINTS = 500;
     private const LDR_BILLING_POLICY = 'first-payment-month-fourth-day-cutoff-v1';
     private ?ReviewInvoiceNumbers $reviewNumbers = null;
 
@@ -513,9 +514,11 @@ class GenerateLendingTowerInvoices extends Command
         if ($this->duplicateValues(array_column($enrollments, 'LLG_ID')) !== []) {
             throw new RuntimeException('LDR enrollment query returned duplicate clients; invoice was not generated.');
         }
-        $deductions = $window['lookback_enabled'] ? $this->ldrLookback($azure, $window) : [];
+        [$deductions, $deductionBasisPoints] = $window['lookback_enabled']
+            ? $this->ldrLookback($azure, $window)
+            : [[], $this->ldrBasisPoints()];
 
-        return $this->summarizeLdr($enrollments, $deductions, $start, $end) + ['window' => $window];
+        return $this->summarizeLdr($enrollments, $deductions, $start, $end, $deductionBasisPoints) + ['window' => $window];
     }
 
     private function ldrLookback(DBConnector $azure, array $window): array
@@ -524,9 +527,9 @@ class GenerateLendingTowerInvoices extends Command
         if ($today < $window['invoice_date']) {
             throw new RuntimeException('The LDR lookback cannot be finalized before ' . $window['invoice_date'] . '.');
         }
-        $population = $this->billedLdrPopulation($window['lookback_month']);
+        [$population, $deductionBasisPoints] = $this->billedLdrPopulation($window['lookback_month']);
         if ($population === []) {
-            return [];
+            return [[], $deductionBasisPoints];
         }
         $current = [];
         foreach (array_chunk(array_column($population, 'LLG_ID'), 400) as $ids) {
@@ -554,7 +557,7 @@ class GenerateLendingTowerInvoices extends Command
                 }
             }
         }
-        return LdrInvoiceLookback::evaluate($population, $current, $counts);
+        return [LdrInvoiceLookback::evaluate($population, $current, $counts), $deductionBasisPoints];
     }
 
     private function billedLdrPopulation(string $month): array
@@ -564,7 +567,7 @@ class GenerateLendingTowerInvoices extends Command
         $marker = $folder . '/LT-LDR-' . $month . '.sent.json';
         if (!$disk->exists($marker)) {
             $this->warn("[WARN] No sent LDR invoice is recorded for {$month}; no clients from that month will be taken back.");
-            return [];
+            return [[], $this->ldrBasisPoints()];
         }
         $receipt = json_decode($disk->get($marker), true, 512, JSON_THROW_ON_ERROR);
         $path = $receipt['population_path'] ?? '';
@@ -573,10 +576,11 @@ class GenerateLendingTowerInvoices extends Command
         }
         $snapshot = json_decode($disk->get($path), true, 512, JSON_THROW_ON_ERROR);
         $expected = LdrInvoiceWindow::forMonth($month);
+        $billedBasisPoints = $snapshot['fee_basis_points'] ?? null;
         if (($snapshot['version'] ?? null) !== 1 || ($snapshot['billing_month'] ?? null) !== $month
             || ($snapshot['invoice_number'] ?? null) !== ($receipt['number'] ?? null)
             || ($snapshot['window'] ?? null) !== $expected
-            || ($snapshot['fee_basis_points'] ?? null) !== $this->ldrBasisPoints()
+            || !in_array($billedBasisPoints, [self::LEGACY_LDR_FEE_BASIS_POINTS, $this->ldrBasisPoints()], true)
             || !is_array($snapshot['enrollments'] ?? null)) {
             throw new RuntimeException("The {$month} billed population does not match its invoice receipt and billing policy.");
         }
@@ -597,7 +601,7 @@ class GenerateLendingTowerInvoices extends Command
         if ($this->sumBasis($population, 'retained LDR enrollment')['cents'] !== ($snapshot['gross_basis_cents'] ?? null)) {
             throw new RuntimeException('The retained LDR debt basis does not reconcile to its billed population.');
         }
-        return $population;
+        return [$population, $billedBasisPoints];
     }
 
     /**
@@ -607,8 +611,9 @@ class GenerateLendingTowerInvoices extends Command
      * @param  array<int, array<string, mixed>>  $enrollments
      * @param  array<int, array<string, mixed>>  $deductions
      */
-    private function summarizeLdr(array $enrollments, array $deductions, string $start, string $end): array
+    private function summarizeLdr(array $enrollments, array $deductions, string $start, string $end, ?int $deductionBasisPoints = null): array
     {
+        $deductionBasisPoints ??= $this->ldrBasisPoints();
         foreach (array_merge($enrollments, $deductions) as $row) {
             if (!in_array($row['Program'] ?? 'LDR', ['LDR', 'Progress Law'], true)) {
                 throw new RuntimeException('Unknown program in the combined invoice population.');
@@ -624,7 +629,7 @@ class GenerateLendingTowerInvoices extends Command
             $basis = $this->sumBasis($rows, $program . ' enrollment')['cents'];
             $creditBasis = $this->sumBasis($credits, $program . ' lookback')['cents'];
             $programs[$program] = ['count' => count($rows), 'basis_cents' => $basis,
-                'gross_cents' => $this->ldrFee($basis), 'deduction_cents' => $this->ldrFee($creditBasis)];
+                'gross_cents' => $this->ldrFee($basis, $this->ldrBasisPoints()), 'deduction_cents' => $this->ldrFee($creditBasis, $deductionBasisPoints)];
         }
         // Round each printed company line to cents, then sum those exact amounts.
         $gross = array_sum(array_column($programs, 'gross_cents'));
@@ -643,6 +648,7 @@ class GenerateLendingTowerInvoices extends Command
             'deductions' => $deductions,
             'gross_basis_cents' => $grossBasis['cents'],
             'deduction_basis_cents' => $deductionBasis['cents'],
+            'deduction_basis_points' => $deductionBasisPoints,
             'gross_cents' => $gross,
             'deduction_cents' => $deduction,
             'total_cents' => $gross - $deduction,
@@ -748,7 +754,7 @@ class GenerateLendingTowerInvoices extends Command
                     'amount' => $this->money(-$invoice['deduction_cents']),
                     'detail' => !$invoice['window']['lookback_enabled'] ? 'No lookback applies before the February 5, 2027 invoice.' : sprintf(
                         '%s of %s for %s clients billed for %s who cancelled or had fewer than 3 payment equivalents by their first cleared payment + 3 months',
-                        $rate,
+                        $this->ldrRateLabel($invoice['deduction_basis_points']),
                         $this->money($invoice['deduction_basis_cents']),
                         number_format(count($invoice['deductions'])),
                         (new DateTimeImmutable($invoice['window']['lookback_start']))->format('F Y')
@@ -757,7 +763,7 @@ class GenerateLendingTowerInvoices extends Command
             ],
             'total_due' => $this->money($invoice['total_cents']),
             'notes' => [
-                'Billed to Liberty Debt Relief, including Progress Law. Both programs are billed at 5% of sold debt, or enrolled debt where no sold debt is recorded.',
+                "Billed to Liberty Debt Relief, including Progress Law. Both programs are billed at {$rate} of sold debt, or enrolled debt where no sold debt is recorded.",
                 "Please include invoice number {$number} with your payment. Questions: " . $this->liveSender(),
             ],
         ];
@@ -799,7 +805,7 @@ class GenerateLendingTowerInvoices extends Command
                 '%s clients, debt basis %s, deduction at %s = %s',
                 number_format(count($invoice['deductions'])),
                 $this->money($invoice['deduction_basis_cents']),
-                $rate,
+                $this->ldrRateLabel($invoice['deduction_basis_points']),
                 $this->money($invoice['deduction_cents'])
             ),
             ['LLG ID', 'Client', 'First Payment Date', 'First Payment Cleared', 'Individual Cutoff',
@@ -824,9 +830,9 @@ class GenerateLendingTowerInvoices extends Command
         return $book->toBytes();
     }
 
-    private function ldrRateLabel(): string
+    private function ldrRateLabel(?int $basisPoints = null): string
     {
-        return rtrim(rtrim(number_format($this->ldrBasisPoints() / 100, 2), '0'), '.') . '%';
+        return rtrim(rtrim(number_format(($basisPoints ?? $this->ldrBasisPoints()) / 100, 2), '0'), '.') . '%';
     }
 
     private function usingReviewTerms(): bool
@@ -1173,13 +1179,13 @@ class GenerateLendingTowerInvoices extends Command
     }
 
     /** The LDR fee on a debt basis, rounded half up to the cent. */
-    private function ldrFee(int $basisCents): int
+    private function ldrFee(int $basisCents, int $basisPoints): int
     {
         if ($basisCents < 0) {
             throw new RuntimeException('LDR debt basis is negative (' . $this->money($basisCents) . ').');
         }
 
-        return intdiv($basisCents * $this->ldrBasisPoints() + 5000, 10000);
+        return intdiv($basisCents * $basisPoints + 5000, 10000);
     }
 
     /**

@@ -177,15 +177,20 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
             ['LLG_ID' => '0002', 'Client' => 'Second Client', 'First_Payment_Cleared_Date' => '2026-08-04', 'Debt_Source' => 'Debt_Amount', 'Debt_Basis' => '2000.00'],
         ], [
             ['LLG_ID' => '0001', 'Client' => 'Test Client', 'First_Payment_Cleared_Date' => '2026-08-03', 'Lookback_Date' => null, 'Cancel_Date' => '2026-08-10', 'Debt_Basis' => '1000.50'],
-        ], '2026-08-01', '2026-09-01']);
+        ], '2026-08-01', '2026-09-01', 500]);
+        self::assertSame(21004, $invoice['gross_cents']);
+        self::assertSame(5003, $invoice['deduction_cents']);
+        self::assertSame(16001, $invoice['total_cents']);
         $bytes = $this->invoke('ldrBackup', [$invoice, ['month' => 'August 2026'], 'LT-LDR-2026-08']);
         $path = tempnam(sys_get_temp_dir(), 'lt-test-');
         try {
             file_put_contents($path, $bytes);
             $book = IOFactory::load($path);
             self::assertSame(['Enrollments', 'Lookback Deduction'], $book->getSheetNames());
-            self::assertEquals(3000.50, $book->getSheet(0)->getCell('E7')->getCalculatedValue());
-            self::assertEquals(1000.50, $book->getSheet(1)->getCell('F6')->getCalculatedValue());
+            self::assertEquals(3000.50, $book->getSheet(0)->getCell('G7')->getCalculatedValue());
+            self::assertEquals(1000.50, $book->getSheet(1)->getCell('K6')->getCalculatedValue());
+            self::assertStringContainsString('gross at 7%', $book->getSheet(0)->getCell('A2')->getValue());
+            self::assertStringContainsString('deduction at 5%', $book->getSheet(1)->getCell('A2')->getValue());
             foreach ($book->getAllSheets() as $index => $sheet) {
                 $this->assertHiddenGridlines($path, $index + 1);
                 self::assertSame(19.0, $sheet->getColumnDimension('A')->getWidth());
