@@ -17,7 +17,7 @@ class GenerateAdvanceRequest extends Command
                             {--advance-month= : Advance month displayed on the email and invoice, as YYYY-MM (defaults to the reporting month)}
                             {--invoice-date= : Invoice issue date as YYYY-MM-DD (defaults to today)}
                             {--review-terms : Use company-to-company review numbering; requires --send-to-me or --dry-run}
-                            {--company=all : Send LDR, PLAW, or all; allocation always includes both companies}
+                            {--company=all : Send LDR, PLAW, or all; the December 2026 advance is LDR only}
                             {--dry-run : Calculate and display results without sending email}
                             {--send-to-me : Send only to oduai@libertydebtrelief.com instead of TblReports recipients}';
 
@@ -27,6 +27,7 @@ class GenerateAdvanceRequest extends Command
     private const LDR_SENDER = 'NGF@libertydebtrelief.com';
     private const PROGRESS_LAW_SENDER = 'NGF@progresslaw.com';
     private const ADVANCE_TOTAL = 1000000.0;
+    private const LDR_ONLY_ADVANCE_START = '2026-12-01';
 
     private ?AdvanceRequestRegistration $registration = null;
     private ?ReviewInvoiceNumbers $reviewNumbers = null;
@@ -51,6 +52,14 @@ class GenerateAdvanceRequest extends Command
         }
         $window = $this->resolveMonthWindow();
         $advanceWindow = $this->resolveMonthWindow('advance-month', $window);
+        $ldrOnly = $advanceWindow['start'] === self::LDR_ONLY_ADVANCE_START;
+        if ($ldrOnly && $company === 'PLAW') {
+            $this->error('The December 2026 advance is issued by LDR.');
+            return Command::FAILURE;
+        }
+        if ($ldrOnly) {
+            $company = 'LDR';
+        }
         $invoiceDate = $this->resolveInvoiceDate();
         $this->info("[INFO] Advance request period: {$window['label']} ({$window['start']} through {$window['end_exclusive']})");
         $this->info('[INFO] Advance month: ' . $advanceWindow['label'] . '; invoice date: ' . $invoiceDate->format('Y-m-d'));
@@ -73,56 +82,15 @@ class GenerateAdvanceRequest extends Command
         }
 
         try {
-            $azureRows = $this->fetchAzureEnrollments($azure, $window);
             $tranche = $this->fetchNextTranche($azure);
-
-            $capturedIds = [];
-            $amounts = ['LDR' => 0.0, 'Progress Law' => 0.0];
-            foreach ($azureRows as $row) {
-                $id = $this->normalizeLlgId($row['LLG_ID'] ?? '');
-                if ($id !== '') {
-                    $capturedIds[$id] = true;
-                }
-                $program = (($row['PROGRAM'] ?? '') === 'Progress Law') ? 'Progress Law' : 'LDR';
-                $amounts[$program] += (float) ($row['DEBT'] ?? 0);
-            }
-
-            $this->info(sprintf('[INFO] Azure: LDR $%0.2f | Progress Law $%0.2f | captured enrollments %d',
-                $amounts['LDR'], $amounts['Progress Law'], count($capturedIds)));
-
-            foreach ([
-                ['environment' => 'ldr', 'program' => 'LDR', 'statuses' => [377644, 377643]],
-                ['environment' => 'plaw', 'program' => 'Progress Law', 'statuses' => [377681, 377685, 377680]],
-            ] as $source) {
-                $snowflake = DBConnector::fromEnvironment($source['environment']);
-                $rows = $this->fetchSnowflakeEnrollments(
-                    $snowflake,
-                    $window,
-                    $source['statuses'],
-                    $source['program']
-                );
-
-                $additional = 0.0;
-                foreach ($rows as $row) {
-                    $id = $this->normalizeLlgId('LLG-' . ($row['CONTACT_ID'] ?? ''));
-                    if ($id !== '' && isset($capturedIds[$id])) {
-                        continue;
-                    }
-                    $additional += (float) ($row['TOTAL_DEBT'] ?? 0);
-                }
-
-                $amounts[$source['program']] += $additional;
-                $this->info(sprintf('[INFO] Snowflake %s: additional $%0.2f from %d qualifying contacts.',
-                    $source['program'], $additional, count($rows)));
-            }
+            $allocation = $ldrOnly
+                ? ['ldr' => self::ADVANCE_TOTAL, 'progress_law' => 0.0]
+                : $this->calculateEnrollmentAllocation($azure, $window);
         } catch (\Throwable $e) {
             $this->error('Advance request calculation failed: ' . $e->getMessage());
             Log::error('GenerateAdvanceRequest: calculation failed', ['exception' => $e]);
             return Command::FAILURE;
         }
-
-        $allocation = $this->calculateAllocation($amounts['LDR'], $amounts['Progress Law']);
-        $this->info(sprintf('[INFO] Final debt: LDR $%0.2f | Progress Law $%0.2f', $amounts['LDR'], $amounts['Progress Law']));
 
         $this->info(sprintf('[INFO] Allocation: LDR $%0.2f | Progress Law $%0.2f | Tranche %s',
             $allocation['ldr'], $allocation['progress_law'], $tranche));
@@ -275,6 +243,44 @@ class GenerateAdvanceRequest extends Command
             throw new \InvalidArgumentException('Invalid --invoice-date; expected a valid YYYY-MM-DD date.');
         }
         return $date;
+    }
+
+    private function calculateEnrollmentAllocation(DBConnector $azure, array $window): array
+    {
+        $capturedIds = [];
+        $amounts = ['LDR' => 0.0, 'Progress Law' => 0.0];
+        foreach ($this->fetchAzureEnrollments($azure, $window) as $row) {
+            $id = $this->normalizeLlgId($row['LLG_ID'] ?? '');
+            if ($id !== '') {
+                $capturedIds[$id] = true;
+            }
+            $program = ($row['PROGRAM'] ?? '') === 'Progress Law' ? 'Progress Law' : 'LDR';
+            $amounts[$program] += (float) ($row['DEBT'] ?? 0);
+        }
+        $this->info(sprintf('[INFO] Azure: LDR $%0.2f | Progress Law $%0.2f | captured enrollments %d',
+            $amounts['LDR'], $amounts['Progress Law'], count($capturedIds)));
+
+        foreach ([
+            ['environment' => 'ldr', 'program' => 'LDR', 'statuses' => [377644, 377643]],
+            ['environment' => 'plaw', 'program' => 'Progress Law', 'statuses' => [377681, 377685, 377680]],
+        ] as $source) {
+            $snowflake = DBConnector::fromEnvironment($source['environment']);
+            $rows = $this->fetchSnowflakeEnrollments($snowflake, $window, $source['statuses'], $source['program']);
+            $additional = 0.0;
+            foreach ($rows as $row) {
+                $id = $this->normalizeLlgId('LLG-' . ($row['CONTACT_ID'] ?? ''));
+                if ($id !== '' && isset($capturedIds[$id])) {
+                    continue;
+                }
+                $additional += (float) ($row['TOTAL_DEBT'] ?? 0);
+            }
+            $amounts[$source['program']] += $additional;
+            $this->info(sprintf('[INFO] Snowflake %s: additional $%0.2f from %d qualifying contacts.',
+                $source['program'], $additional, count($rows)));
+        }
+        $this->info(sprintf('[INFO] Final debt: LDR $%0.2f | Progress Law $%0.2f', $amounts['LDR'], $amounts['Progress Law']));
+
+        return $this->calculateAllocation($amounts['LDR'], $amounts['Progress Law']);
     }
 
     private function fetchAzureEnrollments(DBConnector $connector, array $window): array

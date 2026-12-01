@@ -4,7 +4,9 @@ LDR uses MS_TENANT_ID, MS_CLIENT_ID, and MS_CLIENT_SECRET, sending from `ADVANCE
 Progress Law uses PLAW_MS_TENANT_ID, PLAW_MS_CLIENT_ID, and PLAW_MS_CLIENT_SECRET, sending from `ADVANCE_REQUEST_PLAW_FROM` (default NGF@progresslaw.com).
 Private tests use the same company-specific credentials and sender as production, with only oduai@libertydebtrelief.com and no CC/BCC.
 
-`--company=PLAW` or `--company=LDR` limits delivery and PDF generation to that company. Both companies still participate in the allocation calculation. Omit the option to send both. Production recipients remain AdvanceRequest rows in TblReports with the matching company.
+`--company=PLAW` or `--company=LDR` limits delivery and PDF generation to that company. For split advances, both companies participate in the allocation calculation and omitting the option sends both. Production recipients remain AdvanceRequest rows in TblReports with the matching company.
+
+For the December 2026 advance, selected by `--advance-month=2026-12` or `--month=2026-12`, the full $1,000,000 is invoiced by LDR. In that period, `--company=all` sends only to the LDR report recipients and an explicit `--company=PLAW` is rejected.
 
 ```sh
 php artisan Generate:advance-request --month=2026-09 --company=PLAW --send-to-me

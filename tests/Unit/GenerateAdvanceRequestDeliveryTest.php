@@ -3,9 +3,11 @@
 namespace Cmd\Reports\Tests\Unit;
 
 use Cmd\Reports\Console\Commands\GenerateAdvanceRequest;
+use Illuminate\Console\OutputStyle;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 class GenerateAdvanceRequestDeliveryTest extends TestCase
 {
@@ -88,6 +90,20 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
         $method = (new ReflectionClass($command))->getMethod('resolveMonthWindow');
         $window = $method->invoke($command);
         self::assertSame($window, $method->invoke($command, 'advance-month', $window));
+    }
+
+    public function test_december_advance_rejects_progress_law_before_delivery(): void
+    {
+        $command = new GenerateAdvanceRequest();
+        $input = new ArrayInput([
+            '--month' => '2026-11', '--advance-month' => '2026-12', '--company' => 'PLAW',
+        ], $command->getDefinition());
+        $output = new BufferedOutput();
+        $command->setInput($input);
+        $command->setOutput(new OutputStyle($input, $output));
+
+        self::assertSame(GenerateAdvanceRequest::FAILURE, $command->handle());
+        self::assertStringContainsString('The December 2026 advance is issued by LDR.', $output->fetch());
     }
 
     public function test_invalid_invoice_date_is_rejected_before_delivery(): void
