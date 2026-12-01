@@ -19,7 +19,8 @@ use Illuminate\Support\Carbon;
  * output (automation_logs.output), e.g.:
  *
  *   [INFO] [LDR] HEALTH resolved=12 nsf=340 grace=49 manual=26 queued=938 completed=24 \
- *          voids_verified=1 alerts partial_void=0 session_failure=0 company_failed=0 drop_not_land=0
+ *          voids_verified=1 tasks_created=2 tasks_open=5 \
+ *          alerts partial_void=0 session_failure=0 company_failed=0 drop_not_land=0 task_failed=0
  *
  * This command reads those lines back from automation_logs and flags anomalies. It issues SELECTs
  * only — no Snowflake, no DPP, no writes. Weekday-aware: cancels (and therefore voids) run only on
@@ -249,6 +250,7 @@ class ResumePaymentsHealth extends Command
         $sessionFailure = $counts['session_failure'] ?? 0;
         $companyFailed  = $counts['company_failed'] ?? 0;
         $dropNotLand    = $counts['drop_not_land'] ?? 0;
+        $taskFailed     = $counts['task_failed'] ?? 0;
         $completed      = $counts['completed'] ?? 0;
 
         if ($companyFailed > 0) {
@@ -262,6 +264,9 @@ class ResumePaymentsHealth extends Command
         }
         if ($dropNotLand > 0) {
             $out[] = $this->anomaly('WARN', $date, $co, "drop_not_land={$dropNotLand} — drop didn't take effect (Returned-Payments Hold / refund rejection); routed to the Release-Hold sheet.");
+        }
+        if ($taskFailed > 0) {
+            $out[] = $this->anomaly('WARN', $date, $co, "task_failed={$taskFailed}: the Billing \"NSF - Manual Review for Cancellation\" task could not be created (Forth error); those clients were emailed instead.");
         }
         if ($expectsCancels && ! $isWeekend && $completed === 0) {
             $out[] = $this->anomaly('WARN', $date, $co, 'completed=0 on a weekday --execute-cancels run — expected ≥1 cancel; verify the run actually cancelled.');
@@ -350,7 +355,7 @@ class ResumePaymentsHealth extends Command
             return '—';
         }
 
-        $abbrev = ['partial_void' => 'pv', 'session_failure' => 'sf', 'company_failed' => 'cf', 'drop_not_land' => 'dnl'];
+        $abbrev = ['partial_void' => 'pv', 'session_failure' => 'sf', 'company_failed' => 'cf', 'drop_not_land' => 'dnl', 'task_failed' => 'tf'];
         $parts  = [];
         foreach ($abbrev as $key => $short) {
             $n = $counts[$key] ?? 0;

@@ -132,6 +132,92 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
             ]);
     }
 
+    /**
+     * A contact's Forth tasks, open and completed: GET /contacts/{id}/tasks.
+     *
+     * Forth returns at most the contact's OLDEST 100 tasks (response.results) plus the real total
+     * (response.count), and ignores page/limit/per_page/perPage (verified 2026-12-01). So when
+     * total > count(tasks) the list is cut off and the newest tasks are missing; callers must not
+     * read "not in the list" as "doesn't exist" then.
+     * Returns null when the call fails, so the caller can tell "no tasks" from "couldn't check".
+     *
+     * @return array{tasks: list<array<string, mixed>>, total: int}|null
+     */
+    public function getContactTasks(string $tenantId, string $contactId): ?array
+    {
+        try {
+            $response = $this->crmClient($tenantId)->get("/contacts/{$contactId}/tasks");
+        } catch (\Throwable $e) {
+            Log::warning('Forth tasks: list failed', [
+                'tenant_id' => $tenantId,
+                'contact_id' => $contactId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        $results = $response->json('response.results');
+        if (!$response->successful() || !is_array($results) || !array_is_list($results)) {
+            Log::warning('Forth tasks: list rejected or unexpected shape', [
+                'tenant_id' => $tenantId,
+                'contact_id' => $contactId,
+                'status' => $response->status(),
+            ]);
+
+            return null;
+        }
+
+        $count = $response->json('response.count');
+
+        return [
+            'tasks' => $results,
+            'total' => is_numeric($count) ? max((int) $count, count($results)) : count($results),
+        ];
+    }
+
+    /**
+     * Create a Forth CRM task: POST /tasks. Returns the new task id, or null on failure.
+     * Never retried here: a timeout may still have created the task, and the next run's
+     * open-task check is what prevents a duplicate.
+     *
+     * @param array<string, mixed> $payload
+     */
+    public function createTask(string $tenantId, array $payload): ?string
+    {
+        $context = [
+            'tenant_id' => $tenantId,
+            'contact_id' => $payload['contact_id'] ?? null,
+            'defined_task' => $payload['defined_task'] ?? null,
+        ];
+
+        try {
+            $response = $this->crmClient($tenantId)->post('/tasks', $payload);
+        } catch (\Throwable $e) {
+            Log::error('Forth tasks: create failed', $context + ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        $code = $response->json('status.code');
+        $id = $response->json('response.id') ?? $response->json('data.id');
+        $okCode = $code === null || (is_numeric($code) && (int) $code >= 200 && (int) $code < 300);
+
+        if (!$response->successful() || !$okCode || !is_scalar($id) || !ctype_digit((string) $id)) {
+            Log::error('Forth tasks: create rejected', $context + [
+                'status' => $response->status(),
+                'api_code' => $code,
+                'response' => mb_substr($response->body(), 0, 500),
+            ]);
+
+            return null;
+        }
+
+        Log::info('Forth tasks: created', $context + ['task_id' => (string) $id]);
+
+        return (string) $id;
+    }
+
     public function getContactTransactions(PmodWorkItem $workItem): array
     {
         Log::info('PMOD: Fetching contact transactions via ForthPay reports', [

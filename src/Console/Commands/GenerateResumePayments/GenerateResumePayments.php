@@ -51,6 +51,9 @@ final class GenerateResumePayments extends Command
         {--probe-resume= : Diagnostic only — probe the Forth resume-payments API for ONE contact id. READ-ONLY by default (token health + contact resolve + transactions paths; safe on any contact). Tenant = first --company (default LDR).}
         {--probe-resume-execute : With --probe-resume, also FIRE the resume POST (an action — TEST FILES ONLY). Without it the resume probe is read-only.}
         {--probe-void-settlements= : Diagnostic only — READ-ONLY dump of a single contact settlement-void screen (selectors, void-reason options, settlement rows) plus the pending settlement offers we would target for auto-void. Commits nothing. Tenant = first --company.}
+        {--probe-task= : Diagnostic only. List ONE contact Forth tasks and print the "NSF - Manual Review for Cancellation" Billing task we would create. READ-ONLY unless --probe-task-execute. Tenant = first --company (default LDR).}
+        {--probe-task-execute : With --probe-task, also CREATE that task (an action, TEST FILES ONLY). Still skipped if the contact already has one open.}
+        {--probe-task-type= : With --probe-task, use this Forth task type id instead of BillingReviewTask::TASK_TYPE_ID (test a new type before its id is in code).}
         {--no-recap : Skip the Phase 6 recap email (status writes + resumes still happen). Use for controlled live tests so the team is not emailed a partial run.}
         {--cancels-only : Skip Phase 4 (NSF status updates + resume) and run ONLY the Day-4+ System Cancels. Use with --execute-cancels to work extra cancel batches through the backlog WITHOUT re-writing statuses or re-firing status-change triggers (Jacob 2026-07-20).}
         {--run-on-weekend : Override the Mon-Fri guard and run on a Sat/Sun (business PT). For manual weekend ops only; the scheduled run should never pass this. Dry-runs + probes already run any day.}
@@ -112,6 +115,16 @@ final class GenerateResumePayments extends Command
     private int $healthSessionFailure = 0;
     private int $healthCompanyFailed = 0;
     private int $healthDropNotLand = 0;
+    /** Manual-review hand-off to Billing (flagForBilling): new task / already open / couldn't create. */
+    private int $healthTaskCreated = 0;
+    private int $healthTaskOpen = 0;
+    private int $healthTaskFailed = 0;
+
+    /** Azure SQL connector, kept so flagForBilling can read the TblReports email recipients. */
+    private ?DBConnector $sqlConnector = null;
+
+    /** @var array<string, DBConnector> Snowflake per tenant for snowflakeHasOpenTask (lazy). */
+    private array $taskSnowflake = [];
 
     /**
      * Per-contact enrichment for the recap rows (Jacob 2026-08-11: every sheet shows the
@@ -157,6 +170,13 @@ final class GenerateResumePayments extends Command
         $probeResumeId = (string) ($this->option('probe-resume') ?? '');
         $probeVoidId = (string) ($this->option('probe-void-settlements') ?? '');
         $dryRun = (bool) $this->option('dry-run');
+
+        // --probe-task only talks to the Forth API (no browser, no DPP), so it runs any day and
+        // before the browser lock.
+        $probeTaskId = (string) ($this->option('probe-task') ?? '');
+        if ($probeTaskId !== '') {
+            return $this->runProbeTask($probeTaskId);
+        }
 
         // Mon–Fri guard (Jacob 2026-08-11: "run Mon-Fri and cancel the weekend runs"). A live
         // (non-dry-run) run that fires on a Sat/Sun in business time (America/Los_Angeles) no-ops
@@ -214,6 +234,7 @@ final class GenerateResumePayments extends Command
 
         try {
             $sqlConnector = $this->initializeSqlServerConnector();
+            $this->sqlConnector = $sqlConnector;
         } catch (\Throwable $e) {
             $this->error('Failed to initialize SQL Server connector: ' . $e->getMessage());
             Log::error('GenerateResumePayments: connector init failed', ['exception' => $e]);
@@ -228,6 +249,9 @@ final class GenerateResumePayments extends Command
             $this->healthSessionFailure = 0;
             $this->healthCompanyFailed = 0;
             $this->healthDropNotLand = 0;
+            $this->healthTaskCreated = 0;
+            $this->healthTaskOpen = 0;
+            $this->healthTaskFailed = 0;
             // Per-company recap enrichment maps (enrollment status + cleared-payment count).
             $this->statusByContact = [];
             $this->clearedByContact = [];
@@ -331,7 +355,8 @@ final class GenerateResumePayments extends Command
 
         $this->info(sprintf(
             '[INFO] [%s] HEALTH resolved=%d nsf=%d grace=%d manual=%d queued=%d completed=%d '
-                . 'voids_verified=%d alerts partial_void=%d session_failure=%d company_failed=%d drop_not_land=%d',
+                . 'voids_verified=%d tasks_created=%d tasks_open=%d '
+                . 'alerts partial_void=%d session_failure=%d company_failed=%d drop_not_land=%d task_failed=%d',
             $company,
             $c[self::STAGE_RESOLVED] ?? 0,
             $nsf,
@@ -340,10 +365,13 @@ final class GenerateResumePayments extends Command
             $c[self::STAGE_CANCEL_BACKLOG] ?? 0,
             $c[self::STAGE_CANCEL_COMPLETE] ?? 0,
             $this->healthVoidsVerified,
+            $this->healthTaskCreated,
+            $this->healthTaskOpen,
             $this->healthPartialVoid,
             $this->healthSessionFailure,
             $this->healthCompanyFailed,
             $this->healthDropNotLand,
+            $this->healthTaskFailed,
         ));
     }
 
@@ -369,6 +397,105 @@ final class GenerateResumePayments extends Command
         }
 
         $this->line((string) json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * --probe-task: list one contact's Forth tasks and show the Billing review task a live run would
+     * create (BillingReviewTask). READ-ONLY unless --probe-task-execute, which creates it with the
+     * same open-task rule as the live run. --probe-task-type tests a newly created Forth task type
+     * before its id is in BillingReviewTask::TASK_TYPE_ID. Tenant is the first --company.
+     */
+    private function runProbeTask(string $contactId): int
+    {
+        $company = $this->resolveCompanies()[0] ?? 'LDR';
+        $tenant = strtolower($company);
+        $execute = (bool) $this->option('probe-task-execute');
+        $typeOption = trim((string) ($this->option('probe-task-type') ?? ''));
+        $typeId = $typeOption !== '' ? (int) $typeOption : BillingReviewTask::typeId($tenant);
+
+        if (!ctype_digit($contactId)) {
+            $this->error('--probe-task needs a numeric Forth contact id.');
+            return Command::FAILURE;
+        }
+
+        $this->info("[INFO] Probe-task for contact {$contactId} as {$company}: "
+            . ($execute ? 'WILL CREATE one task if none is open (TEST FILES ONLY).' : 'read-only.'));
+
+        $list = $this->gateway->getContactTasks($tenant, $contactId);
+        if ($list === null) {
+            $this->error('Could not list the contact\'s Forth tasks (see the log for the HTTP status).');
+            return Command::FAILURE;
+        }
+        $tasks = $list['tasks'];
+
+        $this->line('  Tasks on the contact: ' . $list['total'] . ' (Forth returned the oldest ' . count($tasks) . ')');
+        foreach ($tasks as $task) {
+            if (!is_array($task)) {
+                continue;
+            }
+            $assigned = is_array($task['assigned_to'] ?? null)
+                ? ($task['assigned_to']['object'] ?? '?') . ' ' . ($task['assigned_to']['id'] ?? '?')
+                : '?';
+            $this->line(sprintf(
+                '   - task %s  type %s  assigned %s  due %s  %s',
+                $task['id'] ?? '?',
+                $task['defined_task'] ?? '?',
+                $assigned,
+                $task['task_due_date'] ?? '?',
+                BillingReviewTask::isCompleted($task) ? 'completed' : 'OPEN',
+            ));
+        }
+
+        if ($typeId <= 0) {
+            $this->warn("  No task type id for {$company} (BillingReviewTask::TASK_TYPE_ID is 0). "
+                . 'Pass --probe-task-type=<id> once "' . BillingReviewTask::TITLE . '" exists in Forth.');
+            return Command::SUCCESS;
+        }
+
+        $today = (new \DateTimeImmutable('now', new \DateTimeZone('America/Los_Angeles')))->format('Y-m-d');
+        $payload = BillingReviewTask::payload(
+            $tenant,
+            $contactId,
+            $today,
+            BillingReviewTask::note('pending settlements present; manual review', 0.0, 0.0, 0.0) . "\n(TEST created by --probe-task)",
+            false,
+            $typeId,
+        );
+        $cutOff = $list['total'] > count($tasks);
+        $decision = BillingReviewTask::decide(
+            $list,
+            $typeId,
+            fn (): ?bool => $this->snowflakeHasOpenTask($tenant, $contactId, $typeId),
+        );
+
+        if ($cutOff) {
+            $this->line('  List is cut off, so the open-task check also asked Snowflake (TASKS).');
+        }
+        $this->line("  Open task of type {$typeId} already: " . match ($decision) {
+            'open' => 'YES (a live run would skip this client)',
+            'create' => 'no',
+            default => 'UNKNOWN (Snowflake check failed; a live run would email instead of creating)',
+        });
+        $this->line('  POST /tasks body: ' . json_encode($payload, JSON_UNESCAPED_SLASHES));
+
+        if (!$execute) {
+            $this->info('[INFO] Read-only. Add --probe-task-execute on a TEST file to create it.');
+            return Command::SUCCESS;
+        }
+        if ($decision !== 'create') {
+            $this->warn('  Not creating: an open task of this type exists, or it could not be checked (same rule as the live run).');
+            return Command::SUCCESS;
+        }
+
+        $taskId = $this->gateway->createTask($tenant, $payload);
+        if ($taskId === null) {
+            $this->error('  Create FAILED. The log line "Forth tasks: create rejected" has the HTTP status and response.');
+            return Command::FAILURE;
+        }
+
+        $this->info("  Created task {$taskId}. Check it in Forth (type, Billing Department team, due date, note), then complete it.");
 
         return Command::SUCCESS;
     }
@@ -1970,7 +2097,7 @@ final class GenerateResumePayments extends Command
                     'contact_id' => $contactId,
                     'error' => $e->getMessage(),
                 ]);
-                $this->emailCancellationAudit($contactId, 'URGENT — PARTIAL settlement void; client NOT dropped/refunded, reconcile manually: ' . $e->getMessage());
+                $this->flagForBilling($tenant, $contactId, 'Partial settlement void: ' . $e->getMessage(), $balance, $epf, $settlements, $today, urgent: true);
                 $statusChanges[] = $this->row($contactId, $name, self::STAGE_CANCEL_HOLD, $days, $debt, 'URGENT: partial settlement void — client NOT dropped/refunded; reconcile manually');
                 return;
             }
@@ -2020,7 +2147,7 @@ final class GenerateResumePayments extends Command
                 'contact_id' => $contactId,
                 'reason' => $reason,
             ]);
-            $this->emailCancellationAudit($contactId, $reason);
+            $this->flagForBilling($tenant, $contactId, $reason, $balance, $epf, $settlements, $today);
             $statusChanges[] = $this->row($contactId, $name, self::STAGE_CANCEL_HOLD, $days, $debt, 'Cancel flow flagged for manual review: ' . $reason);
             return;
         }
@@ -2256,15 +2383,183 @@ final class GenerateResumePayments extends Command
         return $english;
     }
 
-    private function emailCancellationAudit(string $contactId, string $reason = ''): void
-    {
-        $detail = $reason !== '' ? " Reason: {$reason}." : ' (balance + pending settlements).';
+    /**
+     * Hand a manual-review cancel to Billing (Rama 2026-12-01; replaces the "Cancellation Audit"
+     * email that went to Jennifer). Creates an "NSF - Manual Review for Cancellation" Forth task for the
+     * Billing Department team, unless the contact already has one open. A stuck client comes back
+     * every weekday, so the open-task check is what stops the daily repeats.
+     *
+     * Email (TblReports "Cancellation Audit", per company):
+     *  - new task: a copy goes to the TblReports rows while Billing checks the tasks work
+     *    (billing@ for now; delete the rows to stop it, no deploy needed);
+     *  - task already open: no email;
+     *  - task not created (type not set up yet, or a Forth error): the email ALWAYS goes, falling
+     *    back to the company billing@ address if TblReports has no rows, so a client is never left
+     *    unflagged;
+     *  - URGENT (partial settlement void): always emailed, as well as the task.
+     */
+    private function flagForBilling(
+        string $tenant,
+        string $contactId,
+        string $reason,
+        float $balance,
+        float $epf,
+        float $settlements,
+        string $today,
+        bool $urgent = false,
+    ): void {
+        $typeId = BillingReviewTask::typeId($tenant);
+        $note = BillingReviewTask::note($reason, $balance, $epf, $settlements, $urgent);
+        $taskId = null;
+        $list = null;
 
-        (new EmailSenderService())->sendMailHtml(
-            'Cancellation Audit',
-            "Client {$contactId} is pending cancellation but requires manual review.{$detail} Please review and process manually.",
-            ['jennifer@libertydebtrelief.com'],
-        );
+        if ($typeId <= 0) {
+            $outcome = 'not_configured';
+        } else {
+            $list = $this->gateway->getContactTasks($tenant, $contactId);
+            $decision = BillingReviewTask::decide(
+                $list,
+                $typeId,
+                fn (): ?bool => $this->snowflakeHasOpenTask($tenant, $contactId, $typeId),
+            );
+            if ($decision === 'unknown') {
+                $outcome = 'failed';
+            } elseif ($decision === 'open') {
+                $outcome = 'open';
+            } else {
+                try {
+                    $taskId = $this->gateway->createTask(
+                        $tenant,
+                        BillingReviewTask::payload($tenant, $contactId, $today, $note, $urgent),
+                    );
+                } catch (\Throwable $e) {
+                    Log::error('ResumePayments: Billing task payload/create threw', [
+                        'contact_id' => $contactId,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+                $outcome = $taskId !== null ? 'created' : 'failed';
+            }
+        }
+
+        match ($outcome) {
+            'created' => $this->healthTaskCreated++,
+            'open' => $this->healthTaskOpen++,
+            'failed' => $this->healthTaskFailed++,
+            default => null,
+        };
+
+        Log::info('ResumePayments: manual review handed to Billing', [
+            'tenant' => $tenant,
+            'contact_id' => $contactId,
+            'outcome' => $outcome,
+            'task_id' => $taskId,
+            'urgent' => $urgent,
+            'reason' => $reason,
+            // Forth list cut off at 100 -> the open-task check used Snowflake.
+            'forth_list' => $list === null ? null : count($list['tasks']) . '/' . $list['total'],
+        ]);
+
+        if ($outcome === 'open' && !$urgent) {
+            return;
+        }
+
+        $this->emailCancellationAudit($tenant, $contactId, $note, $outcome, $taskId, $urgent);
+    }
+
+    /**
+     * Does Snowflake (TASKS) show an open task of $typeId on the contact? null when the query fails.
+     * Only asked when Forth's task list is cut off (it returns the oldest 100 tasks; see
+     * BillingReviewTask::decide). Snowflake lags Forth by up to about an hour, which is fine for a
+     * once-a-day run. The one gap: a same-day re-run within that hour on a contact with 100+ tasks.
+     */
+    private function snowflakeHasOpenTask(string $tenant, string $contactId, int $typeId): ?bool
+    {
+        if (!ctype_digit($contactId) || $typeId <= 0) {
+            return null;
+        }
+
+        try {
+            $this->taskSnowflake[$tenant] ??= DBConnector::fromEnvironment($tenant);
+            // Both values are validated integers, so inlining is safe (same as the other queries here).
+            $result = $this->taskSnowflake[$tenant]->queryReadOnly(
+                "SELECT COUNT(*) AS N FROM TASKS
+                  WHERE CONTACT_ID = {$contactId} AND TASK_ITEM_ID = {$typeId}
+                    AND COALESCE(COMPLETED::STRING, 'false') NOT IN ('true', '1')",
+                [],
+                60,
+            );
+        } catch (\Throwable $e) {
+            Log::warning('ResumePayments: Snowflake open-task check failed', [
+                'tenant' => $tenant,
+                'contact_id' => $contactId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        $n = $result['data'][0]['N'] ?? null;
+        if (($result['success'] ?? true) === false || !is_numeric($n)) {
+            Log::warning('ResumePayments: Snowflake open-task check returned no count', [
+                'tenant' => $tenant,
+                'contact_id' => $contactId,
+            ]);
+
+            return null;
+        }
+
+        return (int) $n > 0;
+    }
+
+    private function emailCancellationAudit(
+        string $tenant,
+        string $contactId,
+        string $note,
+        string $outcome,
+        ?string $taskId,
+        bool $urgent,
+    ): void {
+        $company = strtoupper($tenant);
+        $label = $company === 'PLAW' ? 'Progress Law' : 'LDR';
+        $subject = ($urgent ? 'URGENT - ' : '') . "Cancellation Audit - {$label} - Client {$contactId}";
+        $taskLine = match ($outcome) {
+            'created' => 'A Forth task "' . BillingReviewTask::TITLE . "\" was created for the Billing Department (task {$taskId}).",
+            'open' => 'The client already has an open "' . BillingReviewTask::TITLE . '" task in Forth.',
+            'not_configured' => 'No Forth task was created (the task type is not set up yet). Please handle it from this email.',
+            default => 'The Forth task could NOT be created. Please handle it from this email.',
+        };
+        $body = "Client {$contactId} ({$label}) is pending cancellation but requires manual review.<br><br>"
+            . nl2br(htmlspecialchars($note, ENT_QUOTES)) . '<br><br>'
+            . htmlspecialchars($taskLine, ENT_QUOTES);
+
+        $sent = false;
+        if ($this->sqlConnector !== null) {
+            try {
+                $sent = (new EmailSenderService())->sendMailUsingTblReportsHtml(
+                    $this->sqlConnector,
+                    [BillingReviewTask::REPORT_NAME],
+                    [$company],
+                    $subject,
+                    $body,
+                    [],
+                    false, // no REPORT_EXTRA_RECIPIENTS: an empty TblReports list must mean "off"
+                    true,  // strict company: LDR rows never get Progress Law clients and vice versa
+                );
+            } catch (\Throwable $e) {
+                Log::warning('ResumePayments: Cancellation Audit TblReports send failed', [
+                    'contact_id' => $contactId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        // A new, non-urgent task with no TblReports rows = the rollout copy is switched off.
+        if ($sent || ($outcome === 'created' && !$urgent)) {
+            return;
+        }
+
+        (new EmailSenderService())->sendMailHtml($subject, $body, [BillingReviewTask::fallbackEmail($tenant)]);
     }
 
     private function emailReverseFees(string $contactId, string $name): void
