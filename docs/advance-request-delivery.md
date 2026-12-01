@@ -6,7 +6,11 @@ Private tests use the same company-specific credentials and sender as production
 
 `--company=PLAW` or `--company=LDR` limits delivery and PDF generation to that company. For split advances, both companies participate in the allocation calculation and omitting the option sends both. Production recipients remain AdvanceRequest rows in TblReports with the matching company.
 
-For the December 2026 advance, selected by `--advance-month=2026-12` or `--month=2026-12`, the full $1,000,000 is invoiced by LDR. In that period, `--company=all` sends only to the LDR report recipients and an explicit `--company=PLAW` is rejected.
+`--allocation=prorated` is the default and splits the advance using enrolled debt. Use `--allocation=ldr` for any advance month to invoice the full $1,000,000 from LDR. In that mode, `--company=all` uses only the LDR report recipients and `--company=PLAW` is rejected.
+
+```sh
+php artisan Generate:advance-request --advance-month=2026-12 --allocation=ldr --dry-run
+```
 
 ```sh
 php artisan Generate:advance-request --month=2026-09 --company=PLAW --send-to-me

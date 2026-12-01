@@ -25,6 +25,7 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
         self::assertFalse($definition->hasOption('sample'));
         self::assertTrue($definition->hasOption('company'));
         self::assertSame('all', $definition->getOption('company')->getDefault());
+        self::assertSame('prorated', $definition->getOption('allocation')->getDefault());
         self::assertFalse($definition->hasOption('send-live'));
 
         $reflection = new ReflectionClass($command);
@@ -92,18 +93,30 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
         self::assertSame($window, $method->invoke($command, 'advance-month', $window));
     }
 
-    public function test_december_advance_rejects_progress_law_before_delivery(): void
+    public function test_ldr_allocation_rejects_progress_law_before_delivery(): void
     {
         $command = new GenerateAdvanceRequest();
         $input = new ArrayInput([
-            '--month' => '2026-11', '--advance-month' => '2026-12', '--company' => 'PLAW',
+            '--month' => '2027-01', '--allocation' => 'ldr', '--company' => 'PLAW',
         ], $command->getDefinition());
         $output = new BufferedOutput();
         $command->setInput($input);
         $command->setOutput(new OutputStyle($input, $output));
 
         self::assertSame(GenerateAdvanceRequest::FAILURE, $command->handle());
-        self::assertStringContainsString('The December 2026 advance is issued by LDR.', $output->fetch());
+        self::assertStringContainsString('--allocation=ldr cannot be combined with --company=PLAW.', $output->fetch());
+    }
+
+    public function test_unknown_allocation_is_rejected_before_delivery(): void
+    {
+        $command = new GenerateAdvanceRequest();
+        $input = new ArrayInput(['--allocation' => 'unknown'], $command->getDefinition());
+        $output = new BufferedOutput();
+        $command->setInput($input);
+        $command->setOutput(new OutputStyle($input, $output));
+
+        self::assertSame(GenerateAdvanceRequest::FAILURE, $command->handle());
+        self::assertStringContainsString('--allocation must be prorated or ldr.', $output->fetch());
     }
 
     public function test_invalid_invoice_date_is_rejected_before_delivery(): void

@@ -17,7 +17,8 @@ class GenerateAdvanceRequest extends Command
                             {--advance-month= : Advance month displayed on the email and invoice, as YYYY-MM (defaults to the reporting month)}
                             {--invoice-date= : Invoice issue date as YYYY-MM-DD (defaults to today)}
                             {--review-terms : Use company-to-company review numbering; requires --send-to-me or --dry-run}
-                            {--company=all : Send LDR, PLAW, or all; the December 2026 advance is LDR only}
+                            {--company=all : Limit delivery to LDR, PLAW, or all companies in the allocation}
+                            {--allocation=prorated : Split by enrolled debt, or use ldr for the full advance from LDR}
                             {--dry-run : Calculate and display results without sending email}
                             {--send-to-me : Send only to oduai@libertydebtrelief.com instead of TblReports recipients}';
 
@@ -27,7 +28,6 @@ class GenerateAdvanceRequest extends Command
     private const LDR_SENDER = 'NGF@libertydebtrelief.com';
     private const PROGRESS_LAW_SENDER = 'NGF@progresslaw.com';
     private const ADVANCE_TOTAL = 1000000.0;
-    private const LDR_ONLY_ADVANCE_START = '2026-12-01';
 
     private ?AdvanceRequestRegistration $registration = null;
     private ?ReviewInvoiceNumbers $reviewNumbers = null;
@@ -50,16 +50,21 @@ class GenerateAdvanceRequest extends Command
             $this->error('--company must be LDR, PLAW, or all.');
             return Command::FAILURE;
         }
-        $window = $this->resolveMonthWindow();
-        $advanceWindow = $this->resolveMonthWindow('advance-month', $window);
-        $ldrOnly = $advanceWindow['start'] === self::LDR_ONLY_ADVANCE_START;
+        $allocationMode = strtolower(trim((string) $this->option('allocation')));
+        if (!in_array($allocationMode, ['prorated', 'ldr'], true)) {
+            $this->error('--allocation must be prorated or ldr.');
+            return Command::FAILURE;
+        }
+        $ldrOnly = $allocationMode === 'ldr';
         if ($ldrOnly && $company === 'PLAW') {
-            $this->error('The December 2026 advance is issued by LDR.');
+            $this->error('--allocation=ldr cannot be combined with --company=PLAW.');
             return Command::FAILURE;
         }
         if ($ldrOnly) {
             $company = 'LDR';
         }
+        $window = $this->resolveMonthWindow();
+        $advanceWindow = $this->resolveMonthWindow('advance-month', $window);
         $invoiceDate = $this->resolveInvoiceDate();
         $this->info("[INFO] Advance request period: {$window['label']} ({$window['start']} through {$window['end_exclusive']})");
         $this->info('[INFO] Advance month: ' . $advanceWindow['label'] . '; invoice date: ' . $invoiceDate->format('Y-m-d'));
