@@ -28,8 +28,8 @@ final class AdvanceRequestRegistrationTest extends TestCase
         self::assertFalse($off->record('LDR', 'LDR-ADV-20261031-01', 1000.0, 'sent', '%PDF', 'October 2026', '54', 'November 1, 2026'));
         self::assertNull(InvoiceRegistryGate::forGenerator(AdvanceRequestRegistration::SWITCH));
         $command = new GenerateAdvanceRequest();
-        $data = (new ReflectionMethod($command, 'buildInvoiceData'))->invoke($command, 'Progress Law', 344000.0, '53', ['label' => 'September 2026', 'start' => '2026-09-01', 'end_exclusive' => '2026-10-01']);
-        self::assertSame('PLAW-ADV-20260901-53', $data['invoice_number']);
+        $data = (new ReflectionMethod($command, 'buildInvoiceData'))->invoke($command, '53', ['label' => 'September 2026', 'start' => '2026-09-01']);
+        self::assertSame('LDR-ADV-20260901-53', $data['invoice_number']);
     }
 
     public function test_the_number_date_is_the_printed_invoice_date_whatever_the_clock_says(): void
@@ -83,7 +83,7 @@ final class AdvanceRequestRegistrationTest extends TestCase
         self::assertStringContainsString('if (! $isDryRun && ! $sendToMe) {', $source);
         self::assertSame(1, preg_match_all("/\\\$invoice\\['invoice_number'\\] = \\\$registeredNumber;/", $source), 'the only invoice field the registry sets');
         $defaultInvoice = (new ReflectionMethod(GenerateAdvanceRequest::class, 'buildInvoiceData'))->invoke(
-            new GenerateAdvanceRequest(), 'LDR', 656000.0, '53', ['label' => 'September 2026', 'start' => '2026-09-01']
+            new GenerateAdvanceRequest(), '53', ['label' => 'September 2026', 'start' => '2026-09-01']
         );
         self::assertSame(now()->format('F j, Y'), $defaultInvoice['issue_date'], 'the default issue date remains today');
         self::assertSame(2, substr_count($source, "(string) \$invoice['issue_date']"), 'reserve and record both use the printed date, never run time');

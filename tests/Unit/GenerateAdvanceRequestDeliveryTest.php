@@ -3,9 +3,11 @@
 namespace Cmd\Reports\Tests\Unit;
 
 use Cmd\Reports\Console\Commands\GenerateAdvanceRequest;
+use Illuminate\Console\OutputStyle;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 class GenerateAdvanceRequestDeliveryTest extends TestCase
 {
@@ -23,6 +25,7 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
         self::assertFalse($definition->hasOption('sample'));
         self::assertTrue($definition->hasOption('company'));
         self::assertSame('all', $definition->getOption('company')->getDefault());
+        self::assertFalse($definition->hasOption('allocation'));
         self::assertFalse($definition->hasOption('send-live'));
 
         $reflection = new ReflectionClass($command);
@@ -36,48 +39,32 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
     {
         $command = new GenerateAdvanceRequest();
         $method = (new ReflectionClass($command))->getMethod('buildEmailBody');
-        $body = $method->invoke($command, 'LDR', 656000.0, '53', 'September 2026');
+        $body = $method->invoke($command, '55', 'December 2026');
 
-        self::assertStringContainsString('$656,000.00', $body);
+        self::assertStringContainsString('LDR is requesting an advance payment of $1,000,000.00', $body);
         self::assertStringContainsString('attached invoice', $body);
         self::assertStringNotContainsString('REVIEW', strtoupper($body));
         self::assertStringNotContainsString('SAMPLE', strtoupper($body));
     }
 
-    public function test_verification_uses_each_company_production_sender_and_credentials(): void
-    {
-        $command = new GenerateAdvanceRequest();
-        $method = (new ReflectionClass($command))->getMethod('resolveVerificationSender');
-        $prefix = (new ReflectionClass($command))->getMethod('credentialPrefix');
-        self::assertSame('PLAW_MS', $prefix->invoke($command, 'PLAW'));
-        self::assertSame('MS', $prefix->invoke($command, 'LDR'));
-
-        self::assertSame('NGF@progresslaw.com', $method->invoke($command, [
-            'company' => 'PLAW',
-            'sender' => 'NGF@progresslaw.com',
-        ]));
-        self::assertSame('NGF@libertydebtrelief.com', $method->invoke($command, [
-            'company' => 'LDR',
-            'sender' => 'NGF@libertydebtrelief.com',
-        ]));
-    }
-
-    public function test_december_advance_can_use_october_data_with_a_november_invoice_date(): void
+    public function test_advance_month_and_issue_date_remain_selectable(): void
     {
         $command = new GenerateAdvanceRequest();
         $command->setInput(new ArrayInput([
             '--month' => '2026-10', '--advance-month' => '2026-12', '--invoice-date' => '2026-11-01', '--send-to-me' => true,
         ], $command->getDefinition()));
         $reflection = new ReflectionClass($command);
-        $queryWindow = $reflection->getMethod('resolveMonthWindow')->invoke($command);
-        $displayWindow = $reflection->getMethod('resolveMonthWindow')->invoke($command, 'advance-month', $queryWindow);
+        $defaultWindow = $reflection->getMethod('resolveMonthWindow')->invoke($command);
+        $displayWindow = $reflection->getMethod('resolveMonthWindow')->invoke($command, 'advance-month', $defaultWindow);
         $issueDate = $reflection->getMethod('resolveInvoiceDate')->invoke($command);
-        $invoice = $reflection->getMethod('buildInvoiceData')->invoke($command, 'LDR', 600000.0, '53', $displayWindow, $issueDate);
+        $invoice = $reflection->getMethod('buildInvoiceData')->invoke($command, '55', $displayWindow, $issueDate);
 
-        self::assertSame(['label' => 'October 2026', 'start' => '2026-10-01', 'end_exclusive' => '2026-11-01'], $queryWindow);
+        self::assertSame(['label' => 'October 2026', 'start' => '2026-10-01'], $defaultWindow);
         self::assertSame('December 2026', $invoice['month']);
+        self::assertSame('LDR', $invoice['program']);
+        self::assertSame(1000000.0, $invoice['amount']);
         self::assertSame('November 1, 2026', $invoice['issue_date']);
-        self::assertSame('LDR-ADV-20261201-53', $invoice['invoice_number']);
+        self::assertSame('LDR-ADV-20261201-55', $invoice['invoice_number']);
         self::assertFalse($invoice['sample']);
     }
 
@@ -88,6 +75,20 @@ class GenerateAdvanceRequestDeliveryTest extends TestCase
         $method = (new ReflectionClass($command))->getMethod('resolveMonthWindow');
         $window = $method->invoke($command);
         self::assertSame($window, $method->invoke($command, 'advance-month', $window));
+    }
+
+    public function test_command_rejects_progress_law_before_delivery(): void
+    {
+        $command = new GenerateAdvanceRequest();
+        $input = new ArrayInput([
+            '--month' => '2027-01', '--company' => 'PLAW',
+        ], $command->getDefinition());
+        $output = new BufferedOutput();
+        $command->setInput($input);
+        $command->setOutput(new OutputStyle($input, $output));
+
+        self::assertSame(GenerateAdvanceRequest::FAILURE, $command->handle());
+        self::assertStringContainsString('Advance requests are LDR only.', $output->fetch());
     }
 
     public function test_invalid_invoice_date_is_rejected_before_delivery(): void
