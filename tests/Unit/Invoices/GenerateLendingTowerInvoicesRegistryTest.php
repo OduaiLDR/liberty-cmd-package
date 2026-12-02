@@ -48,7 +48,11 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         self::assertTrue($this->deliverLive($cmd, reissue: true));
         self::assertCount(1, $cmd->mail->sent);
         self::assertSame(['Lending Tower Invoice - LDR'], $cmd->mail->sent[0][1]);
-        self::assertStringContainsString('Reissued Lending Tower Invoice LT-LDR-2026-09-R1', $cmd->mail->sent[0][3]);
+        self::assertSame('Lending Tower Invoice LT-LDR-2026-09-R1 - September 2026', $cmd->mail->sent[0][3]);
+        self::assertStringNotContainsStringIgnoringCase('reissued', $cmd->mail->sent[0][4]);
+        self::assertStringNotContainsString('spreadsheet', $cmd->mail->sent[0][4]);
+        self::assertSame(['LT-LDR-2026-09-R1.pdf'], array_column($cmd->mail->sent[0][5], 'name'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09-R1 backup.xlsx'));
         self::assertSame('{"number":"OLD"}', $this->disk()->get($legacy));
         self::assertTrue($this->deliverLive($cmd, reissue: true));
         self::assertCount(1, $cmd->mail->sent);
@@ -189,11 +193,13 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
             self::assertCount(1, $cmd->mail->sent);
             $message = $cmd->mail->sent[0];
             $number = "LT-LDR-{$month}-R1";
-            self::assertSame("Reissued Lending Tower Invoice {$number} - {$label}", $message[0]);
+            self::assertSame("Lending Tower Invoice {$number} - {$label}", $message[0]);
+            self::assertStringNotContainsStringIgnoringCase('reissued', $message[1]);
+            self::assertStringNotContainsString('spreadsheet', $message[1]);
             self::assertSame(['oduai@libertydebtrelief.com'], $message[2]);
             self::assertSame([], $message[3]);
             self::assertSame([], $message[4]);
-            self::assertSame(["{$number}.pdf", "{$number} backup.xlsx"], array_column($message[5], 'name'));
+            self::assertSame(["{$number}.pdf"], array_column($message[5], 'name'));
         }
         self::assertSame(0, $this->store->puts);
         self::assertSame([], $this->disk()->allFiles());
