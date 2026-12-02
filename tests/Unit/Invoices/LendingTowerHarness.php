@@ -5,6 +5,8 @@ namespace Cmd\Reports\Tests\Unit\Invoices;
 use Cmd\Reports\Console\Commands\GenerateLendingTowerInvoices\GenerateLendingTowerInvoices;
 use Cmd\Reports\Services\DBConnector;
 use Cmd\Reports\Services\EmailSenderService;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Config\Repository;
 use Illuminate\Console\OutputStyle;
 use Illuminate\Container\Container;
@@ -40,7 +42,7 @@ final class FakeMailer extends EmailSenderService
     }
 }
 
-/** The real command with only the mailer swapped for the fake. */
+/** The real command with an in-memory enrollment source and mailer. */
 final class LendingTowerUnderTest extends GenerateLendingTowerInvoices
 {
     public function __construct(public FakeMailer $mail)
@@ -58,6 +60,21 @@ final class LendingTowerUnderTest extends GenerateLendingTowerInvoices
     {
         return $this->mail;
     }
+
+    protected function connectToEnrollmentDatabase(): DBConnector
+    {
+        return new class extends DBConnector {
+            public function __construct() {}
+
+            public function querySqlServer(string $sql, array $params = []): array
+            {
+                return ['success' => true, 'data' => [
+                    ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => $params[0], 'Debt_Basis' => '10000.00'],
+                    ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => $params[0], 'Debt_Basis' => '11000.00'],
+                ]];
+            }
+        };
+    }
 }
 
 /** Boots just enough Laravel (local disk in a temp dir, null logger) to run deliver() for real, with a fake mailer. */
@@ -72,6 +89,7 @@ trait LendingTowerHarness
         mkdir($this->root, 0777, true);
         $container = new Container();
         $container->instance('config', new Repository(['filesystems' => ['default' => 'local', 'disks' => ['local' => ['driver' => 'local', 'root' => $this->root]]]]));
+        $container->instance('cache', new CacheRepository(new ArrayStore()));
         $container->instance('filesystem', new FilesystemManager($container));
         $container->instance('log', new NullLogger());
         $this->savedFacade = Facade::getFacadeApplication();
@@ -100,25 +118,17 @@ trait LendingTowerHarness
         return (new ReflectionMethod(GenerateLendingTowerInvoices::class, $method))->invoke($cmd, ...$args);
     }
 
-    /** Live delivery of the September 2026 invoices, as the scheduler would. @return bool all sent */
-    protected function deliverLive(LendingTowerUnderTest $cmd, array $companies = ['PLAW'], bool $live = true, string $testTo = ''): bool
+    /** Send through the normal invoice delivery path with an in-memory mailer. */
+    protected function deliverLive(LendingTowerUnderTest $cmd, bool $live = true, string $testTo = '', bool $reissue = false): bool
     {
         $period = $this->call($cmd, 'periodDetails', ['2026-09-01', '2026-10-01']);
-        $invoices = [];
-        if (in_array('PLAW', $companies, true)) {
-            $invoices['PLAW'] = $this->call($cmd, 'summarizeProgressLaw', [[
-                ['CONTACT_ID' => '001', 'CLIENT' => 'Fake One', 'STATE' => 'CO', 'STATUS_LOCAL' => '2026-09-03 05:00:00', 'BILLABLE_STATUS' => 'Contract Sent', 'CURRENT_STATUS' => 'ProLaw Enrolled'],
-                ['CONTACT_ID' => '002', 'CLIENT' => 'Fake Two', 'STATE' => 'OH', 'STATUS_LOCAL' => '2026-09-04 05:00:00', 'BILLABLE_STATUS' => 'Contract Sent', 'CURRENT_STATUS' => 'ProLaw Enrolled'],
-            ]]);
-        }
-        if (in_array('LDR', $companies, true)) {
-            $invoices['LDR'] = $this->call($cmd, 'summarizeLdr', [[
-                ['LLG_ID' => '0001', 'Client' => 'Fake Client', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '10000.00'],
-            ], [], '2026-09-01', '2026-10-01']);
-        }
+        $programs = $this->call($cmd, 'summarizeEnrollments', [[
+            ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Basis' => '10000.00'],
+            ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => '2026-09-04', 'Debt_Basis' => '11000.00'],
+        ]]);
         $azure = (new \ReflectionClass(DBConnector::class))->newInstanceWithoutConstructor();
 
-        return $this->call($cmd, 'deliver', [$invoices, $period, $azure, '', $testTo, $live]);
+        return $this->call($cmd, 'deliver', [$programs, $period, $azure, '', $testTo, $live, $reissue]);
     }
 
     protected function disk(): \Illuminate\Contracts\Filesystem\Filesystem
