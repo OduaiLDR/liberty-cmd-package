@@ -144,9 +144,9 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         self::assertSame([], $this->invoke('resolveCompanies', ['PLAW']));
         $invoices = $this->invoke('summarizeEnrollments', [[
             ['LLG_ID' => '001234567890123456', 'Program' => 'LDR', 'Client' => '=Literal Client',
-                'First_Payment_Cleared_Date' => '2026-10-31', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '1000.50'],
+                'First_Payment_Cleared_Date' => '2026-10-31', 'Debt_Basis' => '1000.50'],
             ['LLG_ID' => '0002', 'Program' => 'Progress Law', 'Client' => 'Other Client',
-                'First_Payment_Cleared_Date' => '2026-10-01', 'Debt_Source' => 'Debt_Amount', 'Debt_Basis' => '2000.00'],
+                'First_Payment_Cleared_Date' => '2026-10-01', 'Debt_Basis' => '2000.00'],
         ]]);
         self::assertSame(7004, $invoices['LDR']['total_cents']);
         self::assertSame(14000, $invoices['PLAW']['total_cents']);
@@ -173,11 +173,12 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
             self::assertSame('s', $sheet->getCell('B5')->getDataType());
             self::assertSame('First Payment Cleared', $sheet->getCell('C4')->getValue());
             self::assertSame('2026-10-31', $sheet->getCell('C5')->getValue());
-            self::assertEquals(3000.50, $sheet->getCell('E7')->getCalculatedValue());
-            self::assertSame('LDR', $sheet->getCell('F5')->getValue());
-            self::assertSame('Progress Law', $sheet->getCell('F6')->getValue());
+            self::assertSame('Enrolled Debt', $sheet->getCell('D4')->getValue());
+            self::assertEquals(3000.50, $sheet->getCell('D7')->getCalculatedValue());
+            self::assertSame('LDR', $sheet->getCell('E5')->getValue());
+            self::assertSame('Progress Law', $sheet->getCell('E6')->getValue());
             self::assertSame(19.0, $sheet->getColumnDimension('A')->getWidth());
-            self::assertSame('A4:F6', $sheet->getAutoFilter()->getRange());
+            self::assertSame('A4:E6', $sheet->getAutoFilter()->getRange());
             self::assertSame('A5', $sheet->getFreezePane());
             $this->assertHiddenGridlines($path, 1);
             $book->disconnectWorksheets();
@@ -207,7 +208,7 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         $rows = $query->fetchAll(PDO::FETCH_ASSOC);
         self::assertSame(['2', '4'], array_column($rows, 'LLG_ID'));
         self::assertSame(['LDR', 'Progress Law'], array_column($rows, 'Program'));
-        self::assertSame(['Sold_Debt', 'Debt_Amount'], array_column($rows, 'Debt_Source'));
+        self::assertSame([200, 200], array_map('intval', array_column($rows, 'Debt_Basis')));
     }
 
     public function test_empty_backup_remains_a_valid_workbook(): void

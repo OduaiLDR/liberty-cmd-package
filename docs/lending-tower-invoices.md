@@ -1,6 +1,6 @@
 # Lending Tower cleared-month invoices
 
-Lending Tower issues one invoice to Liberty Debt Relief with separate LDR and Progress Law lines. Each line is 7% of the program's total debt basis for enrollments whose first payment cleared during the selected calendar month. The basis uses sold debt when available, with enrolled debt as the fallback. Both line fees are rounded to cents before they are summed.
+Lending Tower issues one invoice to Liberty Debt Relief with separate LDR and Progress Law lines. Each line is 7% of the program's total enrolled debt (`TblEnrollment.Debt_Amount`) for enrollments whose first payment cleared during the selected calendar month. Both line fees are rounded to cents before they are summed.
 
 The first-payment due date and cancellation date do not change the billing month or eligibility. Clearances are included from the first day of the selected month up to, but excluding, the first day of the next month. There is no carryover or lookback deduction. The invoice is dated the first day after the billing month in Pacific time.
 

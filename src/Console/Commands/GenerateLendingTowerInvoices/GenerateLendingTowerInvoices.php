@@ -90,8 +90,7 @@ class GenerateLendingTowerInvoices extends Command
                               AND NOT EXISTS (SELECT 1 FROM TblContactsLDR l WHERE l.LLG_ID = e.LLG_ID))
                      THEN 'Progress Law' ELSE 'LDR' END AS Program,
                CONVERT(char(10), e.First_Payment_Cleared_Date, 23) AS First_Payment_Cleared_Date,
-               CASE WHEN e.Sold_Debt IS NULL THEN 'Debt_Amount' ELSE 'Sold_Debt' END AS Debt_Source,
-               CAST(COALESCE(e.Sold_Debt, e.Debt_Amount) AS DECIMAL(18,2)) AS Debt_Basis
+               CAST(e.Debt_Amount AS DECIMAL(18,2)) AS Debt_Basis
         FROM TblEnrollment e
         WHERE e.First_Payment_Cleared_Date >= ?
           AND e.First_Payment_Cleared_Date < ?
@@ -364,10 +363,10 @@ class GenerateLendingTowerInvoices extends Command
         foreach ($programs as $company => $program) {
             $this->line('<options=bold>' . self::BILL_TO[$company]['name'] . '</>');
             $this->row('First payments cleared', number_format(count($program['enrollments'])));
-            $this->row('Debt basis', $this->money($program['basis_cents']));
+            $this->row('Enrolled debt', $this->money($program['basis_cents']));
             $this->row('Fee at ' . $this->rateLabel(), $this->money($program['total_cents']));
             if ($program['missing_basis'] !== []) {
-                $this->warn(sprintf('[WARN] %d enrollment(s) have neither Sold_Debt nor Debt_Amount and count as $0.', count($program['missing_basis'])));
+                $this->warn(sprintf('[WARN] %d enrollment(s) have no Debt_Amount and count as $0.', count($program['missing_basis'])));
             }
         }
         $this->row('Total due', $this->money(array_sum(array_column($programs, 'total_cents'))));
@@ -377,7 +376,7 @@ class GenerateLendingTowerInvoices extends Command
     {
         $number = $registered ?? self::INVOICE_PREFIX['LDR'] . '-' . $period['suffix'] . ($reissue ? '-R1' : '');
         $notes = [
-            'Fees are based on sold debt, or enrolled debt where no sold debt is recorded.',
+            'Fees are based on enrolled debt.',
             "Please include invoice number {$number} with your payment. Questions: " . $this->liveSender(),
         ];
         if ($reissue) {
@@ -385,7 +384,7 @@ class GenerateLendingTowerInvoices extends Command
         }
 
         return $this->documentBase('LDR', $number, $period) + [
-            'columns' => ['quantity' => 'Debt basis', 'rate' => 'Rate'],
+            'columns' => ['quantity' => 'Enrolled debt', 'rate' => 'Rate'],
             'lines' => array_map(fn (string $company, array $program): array => [
                 'description' => ($company === 'LDR' ? 'LDR' : 'Progress Law') . ' enrollment fee',
                 'detail' => number_format(count($program['enrollments'])) . " first payments cleared in {$period['month']}",
@@ -408,22 +407,21 @@ class GenerateLendingTowerInvoices extends Command
             'Enrollments',
             $title,
             sprintf(
-                '%s first payments cleared, debt basis %s, fee at %s = %s',
+                '%s first payments cleared, enrolled debt %s, fee at %s = %s',
                 number_format(count($enrollments)),
                 $this->money(array_sum(array_column($programs, 'basis_cents'))),
                 $this->rateLabel(),
                 $this->money(array_sum(array_column($programs, 'total_cents')))
             ),
-            ['LLG ID', 'Client', 'First Payment Cleared', 'Debt Source', 'Debt Basis', 'Program'],
+            ['LLG ID', 'Client', 'First Payment Cleared', 'Enrolled Debt', 'Program'],
             array_map(fn (array $row): array => [
                 (string) $row['LLG_ID'],
                 (string) ($row['Client'] ?? ''),
                 (string) ($row['First_Payment_Cleared_Date'] ?? ''),
-                (string) ($row['Debt_Source'] ?? ''),
                 $this->dollars($row['Debt_Basis'] ?? null),
                 (string) $row['Program'],
             ], $enrollments),
-            [4]
+            [3]
         );
 
         return $book->toBytes();

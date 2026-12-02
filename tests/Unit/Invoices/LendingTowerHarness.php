@@ -105,8 +105,8 @@ trait LendingTowerHarness
     {
         $period = $this->call($cmd, 'periodDetails', ['2026-09-01', '2026-10-01']);
         $programs = $this->call($cmd, 'summarizeEnrollments', [[
-            ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '10000.00'],
-            ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => '2026-09-04', 'Debt_Source' => 'Debt_Amount', 'Debt_Basis' => '11000.00'],
+            ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Basis' => '10000.00'],
+            ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => '2026-09-04', 'Debt_Basis' => '11000.00'],
         ]]);
         $azure = (new \ReflectionClass(DBConnector::class))->newInstanceWithoutConstructor();
 
