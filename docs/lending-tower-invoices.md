@@ -6,10 +6,20 @@ The first-payment due date and cancellation date do not change the billing month
 
 `--month` selects the clearing month. For example, `--month=2026-10` produces the November 1 invoice and `--month=2026-11` produces the December 1 invoice. `--company=all` and `--company=LDR` both generate the combined invoice and a backup with a Program column.
 
+Send one private review email per month to `oduai@libertydebtrelief.com` using the configured invoice sender.
+
 ```sh
-php artisan reports:generate-lending-tower-invoices --month=2026-10 --reissue --save=storage/app/lt-review
+php artisan reports:generate-lending-tower-invoices --month=2026-10 --reissue --dry-run --send-to-me
+php artisan reports:generate-lending-tower-invoices --month=2026-11 --reissue --dry-run --send-to-me
+```
+
+Use `--dry-run` by itself to check totals, or `--save=storage/app/lt-review` without `--dry-run` to save the files locally.
+
+After reviewing the previews, run one live command per month with `LENDING_TOWER_INVOICES_LIVE=true` and the sender mailbox configured. Each command sends a separate email to the Lending Tower Invoice - LDR recipients in `TblReports`.
+
+```sh
 php artisan reports:generate-lending-tower-invoices --month=2026-10 --reissue
 php artisan reports:generate-lending-tower-invoices --month=2026-11 --reissue
 ```
 
-The first command saves files. The other two issue replacements to the configured Lending Tower Invoice - LDR recipients in `TblReports` when `LENDING_TOWER_INVOICES_LIVE=true` and the sender mailbox is available. Use `--dry-run` to check totals without creating files. Reissues are archived separately from earlier invoice versions. A completed reissue is skipped on retry. If delivery is uncertain, verify with the mailbox before recovering the recorded attempt.
+Reissues are archived separately from earlier invoice versions. A completed reissue is skipped on retry. If delivery is uncertain, verify with the mailbox before recovering the recorded attempt.

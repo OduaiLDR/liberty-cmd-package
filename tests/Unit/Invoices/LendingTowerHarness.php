@@ -5,6 +5,8 @@ namespace Cmd\Reports\Tests\Unit\Invoices;
 use Cmd\Reports\Console\Commands\GenerateLendingTowerInvoices\GenerateLendingTowerInvoices;
 use Cmd\Reports\Services\DBConnector;
 use Cmd\Reports\Services\EmailSenderService;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Config\Repository;
 use Illuminate\Console\OutputStyle;
 use Illuminate\Container\Container;
@@ -40,7 +42,7 @@ final class FakeMailer extends EmailSenderService
     }
 }
 
-/** The real command with only the mailer swapped for the fake. */
+/** The real command with an in-memory enrollment source and mailer. */
 final class LendingTowerUnderTest extends GenerateLendingTowerInvoices
 {
     public function __construct(public FakeMailer $mail)
@@ -58,6 +60,21 @@ final class LendingTowerUnderTest extends GenerateLendingTowerInvoices
     {
         return $this->mail;
     }
+
+    protected function connectToEnrollmentDatabase(): DBConnector
+    {
+        return new class extends DBConnector {
+            public function __construct() {}
+
+            public function querySqlServer(string $sql, array $params = []): array
+            {
+                return ['success' => true, 'data' => [
+                    ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => $params[0], 'Debt_Basis' => '10000.00'],
+                    ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => $params[0], 'Debt_Basis' => '11000.00'],
+                ]];
+            }
+        };
+    }
 }
 
 /** Boots just enough Laravel (local disk in a temp dir, null logger) to run deliver() for real, with a fake mailer. */
@@ -72,6 +89,7 @@ trait LendingTowerHarness
         mkdir($this->root, 0777, true);
         $container = new Container();
         $container->instance('config', new Repository(['filesystems' => ['default' => 'local', 'disks' => ['local' => ['driver' => 'local', 'root' => $this->root]]]]));
+        $container->instance('cache', new CacheRepository(new ArrayStore()));
         $container->instance('filesystem', new FilesystemManager($container));
         $container->instance('log', new NullLogger());
         $this->savedFacade = Facade::getFacadeApplication();

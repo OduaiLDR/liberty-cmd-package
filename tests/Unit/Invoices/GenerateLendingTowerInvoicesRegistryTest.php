@@ -173,6 +173,41 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         }
     }
 
+    public function test_dry_run_can_email_separate_monthly_previews_only_to_oduai(): void
+    {
+        foreach (['2026-09' => 'September 2026', '2026-10' => 'October 2026'] as $month => $label) {
+            $cmd = $this->command([
+                '--month' => $month,
+                '--reissue' => true,
+                '--dry-run' => true,
+                '--send-to-me' => true,
+                '--save' => $this->root . '/unused',
+            ]);
+            $cmd->useInvoiceGate('LDR', $this->gate());
+
+            self::assertSame(0, $cmd->handle());
+            self::assertCount(1, $cmd->mail->sent);
+            $message = $cmd->mail->sent[0];
+            $number = "LT-LDR-{$month}-R1";
+            self::assertSame("Reissued Lending Tower Invoice {$number} - {$label}", $message[0]);
+            self::assertSame(['oduai@libertydebtrelief.com'], $message[2]);
+            self::assertSame([], $message[3]);
+            self::assertSame([], $message[4]);
+            self::assertSame(["{$number}.pdf", "{$number} backup.xlsx"], array_column($message[5], 'name'));
+        }
+        self::assertSame(0, $this->store->puts);
+        self::assertSame([], $this->disk()->allFiles());
+    }
+
+    public function test_dry_run_by_itself_only_prints_totals(): void
+    {
+        $cmd = $this->command(['--month' => '2026-09', '--dry-run' => true]);
+        self::assertSame(0, $cmd->handle());
+        self::assertStringContainsString('$1,470.00', $this->out->fetch());
+        self::assertSame([], $cmd->mail->sent);
+        self::assertSame([], $this->disk()->allFiles());
+    }
+
     public function test_the_real_switch_defaults_to_off(): void
     {
         self::assertNull(InvoiceRegistryGate::forGenerator('INVOICE_LT_LDR_ENABLED'));

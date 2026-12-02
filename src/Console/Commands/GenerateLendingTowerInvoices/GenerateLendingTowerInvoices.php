@@ -21,7 +21,7 @@ class GenerateLendingTowerInvoices extends Command
     protected $signature = 'reports:generate-lending-tower-invoices
                             {--month= : First-payment clearing month, YYYY-MM (defaults to previous month)}
                             {--company=all : Generate the combined LDR invoice; accepts all or LDR}
-                            {--dry-run : Calculate and print the figures without creating or sending anything}
+                            {--dry-run : Calculate without saving files or sending live. Add --send-to-me for a private email preview}
                             {--save= : Write the PDFs and backup workbooks instead of emailing}
                             {--send-to-me : Send only to oduai@libertydebtrelief.com}
                             {--review-terms : Use company-to-company numbers for private or saved previews}
@@ -194,9 +194,11 @@ class GenerateLendingTowerInvoices extends Command
     public function handle(): int
     {
         $dryRun = (bool) $this->option('dry-run');
-        $saveDir = trim((string) $this->option('save'));
+        $sendToMe = (bool) $this->option('send-to-me');
+        $calculateOnly = $dryRun && !$sendToMe;
+        $saveDir = $dryRun ? '' : trim((string) $this->option('save'));
         $testTo = trim((string) $this->option('test-to'));
-        if ($this->option('send-to-me')) {
+        if ($sendToMe) {
             if ($testTo !== '' && strcasecmp($testTo, 'oduai@libertydebtrelief.com') !== 0) {
                 throw new \InvalidArgumentException('--send-to-me cannot be combined with a different --test-to recipient.');
             }
@@ -221,7 +223,7 @@ class GenerateLendingTowerInvoices extends Command
             return self::FAILURE;
         }
 
-        $lock = $dryRun ? null : Cache::lock($live ? 'lending-tower-invoices' : 'lending-tower-invoices-review', 1800);
+        $lock = $calculateOnly ? null : Cache::lock($live ? 'lending-tower-invoices' : 'lending-tower-invoices-review', 1800);
         if ($lock !== null && ! $lock->get()) {
             $this->error('Another Lending Tower invoice run is in progress.');
 
@@ -249,12 +251,11 @@ class GenerateLendingTowerInvoices extends Command
                 $this->warn('[WARN] This month has not ended yet, so the figures are partial.');
             }
 
-            $azure = DBConnector::fromEnvironment('ldr');
-            $azure->initializeSqlServer();
+            $azure = $this->connectToEnrollmentDatabase();
             $enrollments = $this->sqlServerRows($azure, self::CLEARED_ENROLLMENTS_SQL, [$start, $end]);
             $programs = $this->summarizeEnrollments($enrollments);
             $this->printInvoice($programs);
-            if ($dryRun) {
+            if ($calculateOnly) {
                 return self::SUCCESS;
             }
 
@@ -268,6 +269,14 @@ class GenerateLendingTowerInvoices extends Command
         } finally {
             $lock?->release();
         }
+    }
+
+    protected function connectToEnrollmentDatabase(): DBConnector
+    {
+        $azure = DBConnector::fromEnvironment('ldr');
+        $azure->initializeSqlServer();
+
+        return $azure;
     }
 
     // -------------------------------------------------------------------------
