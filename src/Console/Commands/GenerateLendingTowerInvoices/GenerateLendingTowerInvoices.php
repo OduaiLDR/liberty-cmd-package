@@ -489,7 +489,7 @@ class GenerateLendingTowerInvoices extends Command
             $this->saveFiles($saveDir, $files);
         }
         if ($testTo !== '') {
-            return $this->sendTest('LDR', $document, $files, $period, $testTo, $reissue);
+            return $this->sendTest('LDR', $document, $files, $period, $testTo);
         }
         if ($live) {
             $totalCents = array_sum(array_column($programs, 'total_cents'));
@@ -500,7 +500,7 @@ class GenerateLendingTowerInvoices extends Command
     }
 
     /** @param array<string, string> $files */
-    private function sendTest(string $company, array $document, array $files, array $period, string $to, bool $reissue): bool
+    private function sendTest(string $company, array $document, array $files, array $period, string $to): bool
     {
         $unmarked = (bool) $this->option('send-to-me');
         $notice = $unmarked ? null : sprintf(
@@ -511,11 +511,11 @@ class GenerateLendingTowerInvoices extends Command
 
         $sent = $this->mailer()->sendMailHtml(
             ($unmarked ? '' : '[TEST] ') . $this->subject($document, $period),
-            $this->emailBody($company, $document, $period, $notice, !$reissue),
+            $this->emailBody($company, $document, $period, $notice),
             [$to],
             [],
             [],
-            $this->attachments($files, !$reissue),
+            $this->attachments($files),
             $this->liveSender()
         );
 
@@ -559,8 +559,8 @@ class GenerateLendingTowerInvoices extends Command
             [self::REPORT_NAMES[$company]],
             [],
             $this->subject($document, $period),
-            $this->emailBody($company, $document, $period, null, !$reissue),
-            $this->attachments($files, !$reissue),
+            $this->emailBody($company, $document, $period, null),
+            $this->attachments($files),
             includeEnvExtras: false,
             strictCompany: false,
             fromAddress: $this->liveSender()
@@ -593,36 +593,28 @@ class GenerateLendingTowerInvoices extends Command
         return "Lending Tower Invoice {$document['number']} - {$period['month']}";
     }
 
-    private function emailBody(string $company, array $document, array $period, ?string $testNotice, bool $includeBackup): string
+    private function emailBody(string $company, array $document, array $period, ?string $testNotice): string
     {
         $e = static fn ($value): string => htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
         $notice = $testNotice === null ? '' : '<p><strong>TEST</strong> ' . $e($testNotice) . '</p>';
-        $backupNotice = $includeBackup
-            ? '<p>The attached spreadsheet lists the clients behind the total.</p>'
-            : '';
-
         return $notice . '<p>Hello,</p>'
             . '<p>Please see the attached invoice for first payments cleared in ' . $e($period['month'])
             . ' for ' . $e(self::BILL_TO[$company]['name']) . '.</p>'
             . '<p>Invoice ' . $e($document['number']) . '<br>Total due ' . $e($document['total_due'])
             . '<br>Due ' . $e($document['due_date']) . '</p>'
-            . $backupNotice
+            . '<p>The attached spreadsheet lists the clients behind the total.</p>'
             . '<p>Thank you,<br>Lending Tower</p>';
     }
 
     /** @param array<string, string> $files */
-    private function attachments(array $files, bool $includeBackup): array
+    private function attachments(array $files): array
     {
         $attachments = [];
 
         foreach ($files as $name => $bytes) {
-            $isPdf = str_ends_with($name, '.pdf');
-            if (!$isPdf && !$includeBackup) {
-                continue;
-            }
             $attachments[] = [
                 'name' => $name,
-                'contentType' => $isPdf
+                'contentType' => str_ends_with($name, '.pdf')
                     ? 'application/pdf'
                     : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 'contentBytes' => base64_encode($bytes),
