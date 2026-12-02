@@ -160,6 +160,7 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         self::assertSame('$210.04', $document['total_due']);
         self::assertSame([], $document['totals']);
         self::assertSame('LT-LDR-2026-10-R1', $document['number']);
+        self::assertSame($this->invoke('enrollmentDocument', [$invoices, $period, $document['number'], false]), $document);
 
         $bytes = $this->invoke('enrollmentBackup', [$invoices, $period, 'LT-LDR-2026-10-R1']);
         $path = tempnam(sys_get_temp_dir(), 'lt-test-');

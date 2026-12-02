@@ -388,10 +388,6 @@ class GenerateLendingTowerInvoices extends Command
             'Fees are based on enrolled debt.',
             "Please include invoice number {$number} with your payment. Questions: " . $this->liveSender(),
         ];
-        if ($reissue) {
-            array_unshift($notes, 'This reissued combined invoice replaces the earlier Lending Tower invoice for this billing period.');
-        }
-
         return $this->documentBase('LDR', $number, $period) + [
             'columns' => ['quantity' => 'Enrolled debt', 'rate' => 'Rate'],
             'lines' => array_map(fn (string $company, array $program): array => [
@@ -514,12 +510,12 @@ class GenerateLendingTowerInvoices extends Command
         );
 
         $sent = $this->mailer()->sendMailHtml(
-            ($unmarked ? '' : '[TEST] ') . $this->subject($document, $period, $reissue),
-            $this->emailBody($company, $document, $period, $notice, $reissue),
+            ($unmarked ? '' : '[TEST] ') . $this->subject($document, $period),
+            $this->emailBody($company, $document, $period, $notice, !$reissue),
             [$to],
             [],
             [],
-            $this->attachments($files),
+            $this->attachments($files, !$reissue),
             $this->liveSender()
         );
 
@@ -562,9 +558,9 @@ class GenerateLendingTowerInvoices extends Command
             $azure,
             [self::REPORT_NAMES[$company]],
             [],
-            $this->subject($document, $period, $reissue),
-            $this->emailBody($company, $document, $period, null, $reissue),
-            $this->attachments($files),
+            $this->subject($document, $period),
+            $this->emailBody($company, $document, $period, null, !$reissue),
+            $this->attachments($files, !$reissue),
             includeEnvExtras: false,
             strictCompany: false,
             fromAddress: $this->liveSender()
@@ -592,39 +588,41 @@ class GenerateLendingTowerInvoices extends Command
         return true;
     }
 
-    private function subject(array $document, array $period, bool $reissue): string
+    private function subject(array $document, array $period): string
     {
-        $prefix = $reissue ? 'Reissued ' : '';
-        return "{$prefix}Lending Tower Invoice {$document['number']} - {$period['month']}";
+        return "Lending Tower Invoice {$document['number']} - {$period['month']}";
     }
 
-    private function emailBody(string $company, array $document, array $period, ?string $testNotice, bool $reissue): string
+    private function emailBody(string $company, array $document, array $period, ?string $testNotice, bool $includeBackup): string
     {
         $e = static fn ($value): string => htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
         $notice = $testNotice === null ? '' : '<p><strong>TEST</strong> ' . $e($testNotice) . '</p>';
-        $replacement = $reissue
-            ? '<p>This reissued combined invoice replaces the earlier Lending Tower invoice for this billing period.</p>'
+        $backupNotice = $includeBackup
+            ? '<p>The attached spreadsheet lists the clients behind the total.</p>'
             : '';
 
         return $notice . '<p>Hello,</p>'
             . '<p>Please see the attached invoice for first payments cleared in ' . $e($period['month'])
             . ' for ' . $e(self::BILL_TO[$company]['name']) . '.</p>'
-            . $replacement
             . '<p>Invoice ' . $e($document['number']) . '<br>Total due ' . $e($document['total_due'])
             . '<br>Due ' . $e($document['due_date']) . '</p>'
-            . '<p>The attached spreadsheet lists the clients behind the total.</p>'
+            . $backupNotice
             . '<p>Thank you,<br>Lending Tower</p>';
     }
 
     /** @param array<string, string> $files */
-    private function attachments(array $files): array
+    private function attachments(array $files, bool $includeBackup): array
     {
         $attachments = [];
 
         foreach ($files as $name => $bytes) {
+            $isPdf = str_ends_with($name, '.pdf');
+            if (!$isPdf && !$includeBackup) {
+                continue;
+            }
             $attachments[] = [
                 'name' => $name,
-                'contentType' => str_ends_with($name, '.pdf')
+                'contentType' => $isPdf
                     ? 'application/pdf'
                     : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 'contentBytes' => base64_encode($bytes),
