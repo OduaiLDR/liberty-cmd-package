@@ -100,25 +100,18 @@ trait LendingTowerHarness
         return (new ReflectionMethod(GenerateLendingTowerInvoices::class, $method))->invoke($cmd, ...$args);
     }
 
-    /** Live delivery of the September 2026 invoices, as the scheduler would. @return bool all sent */
-    protected function deliverLive(LendingTowerUnderTest $cmd, array $companies = ['PLAW'], bool $live = true, string $testTo = ''): bool
+    /** Send through the normal invoice delivery path with an in-memory mailer. */
+    protected function deliverLive(LendingTowerUnderTest $cmd, array $companies = ['PLAW'], bool $live = true, string $testTo = '', bool $reissue = false): bool
     {
         $period = $this->call($cmd, 'periodDetails', ['2026-09-01', '2026-10-01']);
-        $invoices = [];
-        if (in_array('PLAW', $companies, true)) {
-            $invoices['PLAW'] = $this->call($cmd, 'summarizeProgressLaw', [[
-                ['CONTACT_ID' => '001', 'CLIENT' => 'Fake One', 'STATE' => 'CO', 'STATUS_LOCAL' => '2026-09-03 05:00:00', 'BILLABLE_STATUS' => 'Contract Sent', 'CURRENT_STATUS' => 'ProLaw Enrolled'],
-                ['CONTACT_ID' => '002', 'CLIENT' => 'Fake Two', 'STATE' => 'OH', 'STATUS_LOCAL' => '2026-09-04 05:00:00', 'BILLABLE_STATUS' => 'Contract Sent', 'CURRENT_STATUS' => 'ProLaw Enrolled'],
-            ]]);
-        }
-        if (in_array('LDR', $companies, true)) {
-            $invoices['LDR'] = $this->call($cmd, 'summarizeLdr', [[
-                ['LLG_ID' => '0001', 'Client' => 'Fake Client', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '10000.00'],
-            ], [], '2026-09-01', '2026-10-01']);
-        }
+        $invoices = $this->call($cmd, 'summarizeEnrollments', [[
+            ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '10000.00'],
+            ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => '2026-09-04', 'Debt_Source' => 'Debt_Amount', 'Debt_Basis' => '11000.00'],
+        ]]);
+        $invoices = array_intersect_key($invoices, array_fill_keys($companies, true));
         $azure = (new \ReflectionClass(DBConnector::class))->newInstanceWithoutConstructor();
 
-        return $this->call($cmd, 'deliver', [$invoices, $period, $azure, '', $testTo, $live]);
+        return $this->call($cmd, 'deliver', [$invoices, $period, $azure, '', $testTo, $live, $reissue]);
     }
 
     protected function disk(): \Illuminate\Contracts\Filesystem\Filesystem
