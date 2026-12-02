@@ -138,10 +138,10 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         }
     }
 
-    public function test_companies_are_invoiced_separately_at_seven_percent(): void
+    public function test_combined_invoice_lists_both_programs_at_seven_percent(): void
     {
-        self::assertSame(['LDR', 'PLAW'], $this->invoke('resolveCompanies', ['all']));
-        self::assertSame(['PLAW'], $this->invoke('resolveCompanies', ['PLAW']));
+        self::assertSame(['LDR'], $this->invoke('resolveCompanies', ['all']));
+        self::assertSame([], $this->invoke('resolveCompanies', ['PLAW']));
         $invoices = $this->invoke('summarizeEnrollments', [[
             ['LLG_ID' => '001234567890123456', 'Program' => 'LDR', 'Client' => '=Literal Client',
                 'First_Payment_Cleared_Date' => '2026-10-31', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '1000.50'],
@@ -151,17 +151,17 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         self::assertSame(7004, $invoices['LDR']['total_cents']);
         self::assertSame(14000, $invoices['PLAW']['total_cents']);
         $period = $this->invoke('periodDetails', ['2026-10-01', '2026-11-01']);
-        foreach (['LDR' => 'Liberty Debt Relief', 'PLAW' => 'Progress Law'] as $company => $name) {
-            $invoice = $invoices[$company];
-            $document = $this->invoke('enrollmentDocument', [$company, $invoice, $period, null, true]);
-            self::assertSame('November 1, 2026', $document['issue_date']);
-            self::assertSame($name, $document['bill_to']['name']);
-            self::assertSame('7%', $document['lines'][0]['rate']);
-            self::assertSame([], $document['totals']);
-            self::assertStringEndsWith('-R1', $document['number']);
-        }
+        $document = $this->invoke('enrollmentDocument', [$invoices, $period, null, true]);
+        self::assertSame('November 1, 2026', $document['issue_date']);
+        self::assertSame('Liberty Debt Relief', $document['bill_to']['name']);
+        self::assertSame(['LDR enrollment fee', 'Progress Law enrollment fee'], array_column($document['lines'], 'description'));
+        self::assertSame(['7%', '7%'], array_column($document['lines'], 'rate'));
+        self::assertSame(['$70.04', '$140.00'], array_column($document['lines'], 'amount'));
+        self::assertSame('$210.04', $document['total_due']);
+        self::assertSame([], $document['totals']);
+        self::assertSame('LT-LDR-2026-10-R1', $document['number']);
 
-        $bytes = $this->invoke('enrollmentBackup', ['LDR', $invoices['LDR'], $period, 'LT-LDR-2026-10-R1']);
+        $bytes = $this->invoke('enrollmentBackup', [$invoices, $period, 'LT-LDR-2026-10-R1']);
         $path = tempnam(sys_get_temp_dir(), 'lt-test-');
         try {
             file_put_contents($path, $bytes);
@@ -173,9 +173,11 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
             self::assertSame('s', $sheet->getCell('B5')->getDataType());
             self::assertSame('First Payment Cleared', $sheet->getCell('C4')->getValue());
             self::assertSame('2026-10-31', $sheet->getCell('C5')->getValue());
-            self::assertEquals(1000.50, $sheet->getCell('E6')->getCalculatedValue());
+            self::assertEquals(3000.50, $sheet->getCell('E7')->getCalculatedValue());
+            self::assertSame('LDR', $sheet->getCell('F5')->getValue());
+            self::assertSame('Progress Law', $sheet->getCell('F6')->getValue());
             self::assertSame(19.0, $sheet->getColumnDimension('A')->getWidth());
-            self::assertSame('A4:E5', $sheet->getAutoFilter()->getRange());
+            self::assertSame('A4:F6', $sheet->getAutoFilter()->getRange());
             self::assertSame('A5', $sheet->getFreezePane());
             $this->assertHiddenGridlines($path, 1);
             $book->disconnectWorksheets();

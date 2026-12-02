@@ -101,17 +101,16 @@ trait LendingTowerHarness
     }
 
     /** Send through the normal invoice delivery path with an in-memory mailer. */
-    protected function deliverLive(LendingTowerUnderTest $cmd, array $companies = ['PLAW'], bool $live = true, string $testTo = '', bool $reissue = false): bool
+    protected function deliverLive(LendingTowerUnderTest $cmd, bool $live = true, string $testTo = '', bool $reissue = false): bool
     {
         $period = $this->call($cmd, 'periodDetails', ['2026-09-01', '2026-10-01']);
-        $invoices = $this->call($cmd, 'summarizeEnrollments', [[
+        $programs = $this->call($cmd, 'summarizeEnrollments', [[
             ['LLG_ID' => '0001', 'Client' => 'Fake One', 'Program' => 'LDR', 'First_Payment_Cleared_Date' => '2026-09-03', 'Debt_Source' => 'Sold_Debt', 'Debt_Basis' => '10000.00'],
             ['LLG_ID' => '0002', 'Client' => 'Fake Two', 'Program' => 'Progress Law', 'First_Payment_Cleared_Date' => '2026-09-04', 'Debt_Source' => 'Debt_Amount', 'Debt_Basis' => '11000.00'],
         ]]);
-        $invoices = array_intersect_key($invoices, array_fill_keys($companies, true));
         $azure = (new \ReflectionClass(DBConnector::class))->newInstanceWithoutConstructor();
 
-        return $this->call($cmd, 'deliver', [$invoices, $period, $azure, '', $testTo, $live, $reissue]);
+        return $this->call($cmd, 'deliver', [$programs, $period, $azure, '', $testTo, $live, $reissue]);
     }
 
     protected function disk(): \Illuminate\Contracts\Filesystem\Filesystem

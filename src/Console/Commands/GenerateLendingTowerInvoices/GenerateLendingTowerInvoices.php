@@ -15,12 +15,12 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
 
-/** Bills LDR and Progress Law separately at 7% using the first-payment clearing month. */
+/** Bills LDR for both programs at 7% using the first-payment clearing month. */
 class GenerateLendingTowerInvoices extends Command
 {
     protected $signature = 'reports:generate-lending-tower-invoices
                             {--month= : First-payment clearing month, YYYY-MM (defaults to previous month)}
-                            {--company=all : Generate separate LDR and PLAW invoices, or select one company}
+                            {--company=all : Generate the combined LDR invoice; accepts all or LDR}
                             {--dry-run : Calculate and print the figures without creating or sending anything}
                             {--save= : Write the PDFs and backup workbooks instead of emailing}
                             {--send-to-me : Send only to oduai@libertydebtrelief.com}
@@ -29,7 +29,7 @@ class GenerateLendingTowerInvoices extends Command
                             {--reissue : Replace earlier invoices for the month under the cleared-month policy}
                             {--force : Resend a completed cleared-month invoice}';
 
-    protected $description = 'Generate separate Lending Tower invoices for LDR and Progress Law at 7%.';
+    protected $description = 'Generate the Lending Tower invoice to LDR with LDR and Progress Law lines at 7%.';
 
     private const TIMEZONE = 'America/Los_Angeles';
     private const FEE_BASIS_POINTS = 700;
@@ -231,7 +231,10 @@ class GenerateLendingTowerInvoices extends Command
 
         try {
             [$start, $end, $label] = $this->resolvePeriod((string) $this->option('month'));
-            $companies = $this->resolveCompanies((string) $this->option('company'));
+            if ($this->resolveCompanies((string) $this->option('company')) === []) {
+                $this->info('[SKIP] Progress Law is included on the combined LDR invoice.');
+                return self::SUCCESS;
+            }
             $period = $this->periodDetails($start, $end);
             $reissue = (bool) $this->option('reissue');
             if ($reissue && $this->option('force')) {
@@ -250,15 +253,13 @@ class GenerateLendingTowerInvoices extends Command
             $azure = DBConnector::fromEnvironment('ldr');
             $azure->initializeSqlServer();
             $enrollments = $this->sqlServerRows($azure, self::CLEARED_ENROLLMENTS_SQL, [$start, $end]);
-            $invoices = array_intersect_key($this->summarizeEnrollments($enrollments), array_fill_keys($companies, true));
-            foreach ($invoices as $company => $invoice) {
-                $this->printInvoice($company, $invoice);
-            }
+            $programs = $this->summarizeEnrollments($enrollments);
+            $this->printInvoice($programs);
             if ($dryRun) {
                 return self::SUCCESS;
             }
 
-            return $this->deliver($invoices, $period, $azure, $saveDir, $testTo, $live, $reissue)
+            return $this->deliver($programs, $period, $azure, $saveDir, $testTo, $live, $reissue)
                 ? self::SUCCESS : self::FAILURE;
         } catch (\Throwable $e) {
             $this->error('Lending Tower invoices failed: ' . $e->getMessage());
@@ -323,8 +324,8 @@ class GenerateLendingTowerInvoices extends Command
     {
         $company = strtoupper(trim($option));
         return match ($company) {
-            '', 'ALL' => ['LDR', 'PLAW'],
-            'LDR', 'PLAW' => [$company],
+            '', 'ALL', 'LDR' => ['LDR'],
+            'PLAW' => [],
             default => throw new RuntimeException("--company must be PLAW, LDR or all, got '{$option}'."),
         };
     }
@@ -357,66 +358,71 @@ class GenerateLendingTowerInvoices extends Command
         return $invoices;
     }
 
-    private function printInvoice(string $company, array $invoice): void
+    private function printInvoice(array $programs): void
     {
         $this->newLine();
-        $this->line('<options=bold>' . self::BILL_TO[$company]['name'] . '</>');
-        $this->row('First payments cleared', number_format(count($invoice['enrollments'])));
-        $this->row('Debt basis', $this->money($invoice['basis_cents']));
-        $this->row('Fee at ' . $this->rateLabel(), $this->money($invoice['total_cents']));
-        if ($invoice['missing_basis'] !== []) {
-            $this->warn(sprintf('[WARN] %d enrollment(s) have neither Sold_Debt nor Debt_Amount and count as $0.', count($invoice['missing_basis'])));
+        foreach ($programs as $company => $program) {
+            $this->line('<options=bold>' . self::BILL_TO[$company]['name'] . '</>');
+            $this->row('First payments cleared', number_format(count($program['enrollments'])));
+            $this->row('Debt basis', $this->money($program['basis_cents']));
+            $this->row('Fee at ' . $this->rateLabel(), $this->money($program['total_cents']));
+            if ($program['missing_basis'] !== []) {
+                $this->warn(sprintf('[WARN] %d enrollment(s) have neither Sold_Debt nor Debt_Amount and count as $0.', count($program['missing_basis'])));
+            }
         }
+        $this->row('Total due', $this->money(array_sum(array_column($programs, 'total_cents'))));
     }
 
-    private function enrollmentDocument(string $company, array $invoice, array $period, ?string $registered, bool $reissue): array
+    private function enrollmentDocument(array $programs, array $period, ?string $registered, bool $reissue): array
     {
-        $number = $registered ?? self::INVOICE_PREFIX[$company] . '-' . $period['suffix'] . ($reissue ? '-R1' : '');
+        $number = $registered ?? self::INVOICE_PREFIX['LDR'] . '-' . $period['suffix'] . ($reissue ? '-R1' : '');
         $notes = [
             'Fees are based on sold debt, or enrolled debt where no sold debt is recorded.',
             "Please include invoice number {$number} with your payment. Questions: " . $this->liveSender(),
         ];
         if ($reissue) {
-            array_unshift($notes, 'Reissued using first payments cleared during the billing month. The reissued LDR and Progress Law invoices together replace any earlier Lending Tower invoice for this billing period.');
+            array_unshift($notes, 'This reissued combined invoice replaces the earlier Lending Tower invoice for this billing period.');
         }
 
-        return $this->documentBase($company, $number, $period) + [
+        return $this->documentBase('LDR', $number, $period) + [
             'columns' => ['quantity' => 'Debt basis', 'rate' => 'Rate'],
-            'lines' => [[
-                'description' => 'Enrollment fee',
-                'detail' => number_format(count($invoice['enrollments'])) . " first payments cleared in {$period['month']}",
-                'quantity' => $this->money($invoice['basis_cents']),
+            'lines' => array_map(fn (string $company, array $program): array => [
+                'description' => ($company === 'LDR' ? 'LDR' : 'Progress Law') . ' enrollment fee',
+                'detail' => number_format(count($program['enrollments'])) . " first payments cleared in {$period['month']}",
+                'quantity' => $this->money($program['basis_cents']),
                 'rate' => $this->rateLabel(),
-                'amount' => $this->money($invoice['total_cents']),
-            ]],
+                'amount' => $this->money($program['total_cents']),
+            ], array_keys($programs), array_values($programs)),
             'totals' => [],
-            'total_due' => $this->money($invoice['total_cents']),
+            'total_due' => $this->money(array_sum(array_column($programs, 'total_cents'))),
             'notes' => $notes,
         ];
     }
 
-    private function enrollmentBackup(string $company, array $invoice, array $period, string $number): string
+    private function enrollmentBackup(array $programs, array $period, string $number): string
     {
-        $title = "Lending Tower invoice {$number}: " . self::BILL_TO[$company]['name'] . ", {$period['month']}";
+        $title = "Lending Tower invoice {$number}: Liberty Debt Relief, {$period['month']}";
+        $enrollments = array_merge(...array_column($programs, 'enrollments'));
         $book = new InvoiceBackupWorkbook();
         $book->addSheet(
             'Enrollments',
             $title,
             sprintf(
                 '%s first payments cleared, debt basis %s, fee at %s = %s',
-                number_format(count($invoice['enrollments'])),
-                $this->money($invoice['basis_cents']),
+                number_format(count($enrollments)),
+                $this->money(array_sum(array_column($programs, 'basis_cents'))),
                 $this->rateLabel(),
-                $this->money($invoice['total_cents'])
+                $this->money(array_sum(array_column($programs, 'total_cents')))
             ),
-            ['LLG ID', 'Client', 'First Payment Cleared', 'Debt Source', 'Debt Basis'],
+            ['LLG ID', 'Client', 'First Payment Cleared', 'Debt Source', 'Debt Basis', 'Program'],
             array_map(fn (array $row): array => [
                 (string) $row['LLG_ID'],
                 (string) ($row['Client'] ?? ''),
                 (string) ($row['First_Payment_Cleared_Date'] ?? ''),
                 (string) ($row['Debt_Source'] ?? ''),
                 $this->dollars($row['Debt_Basis'] ?? null),
-            ], $invoice['enrollments']),
+                (string) $row['Program'],
+            ], $enrollments),
             [4]
         );
 
@@ -452,50 +458,42 @@ class GenerateLendingTowerInvoices extends Command
         ];
     }
 
-    /**
-     * Render each invoice and its backup, then save, test-send or send live.
-     *
-     * @param  array<string, array<string, mixed>>  $invoices
-     */
-    private function deliver(array $invoices, array $period, DBConnector $azure, string $saveDir, string $testTo, bool $live, bool $reissue = false): bool
+    /** Render and deliver one invoice and its combined backup. */
+    private function deliver(array $programs, array $period, DBConnector $azure, string $saveDir, string $testTo, bool $live, bool $reissue = false): bool
     {
-        $needsReissue = $live && !$reissue && $this->hasLegacyDelivery($period);
-        $renderer = new InvoicePdf($this->pdfWorkDir());
-        $logo = $this->logoDataUri();
-        $allSent = true;
-        foreach ($invoices as $company => $invoice) {
-            if ($live && !$this->shouldSend($company, $period, $reissue)) {
-                continue;
-            }
-            if ($needsReissue) {
-                throw new RuntimeException('A prior invoice or early send exists for this period. Use --reissue to replace it under the cleared-month policy.');
-            }
-            $registered = $live ? $this->registerNumber($company, $period) : null;
-            $reviewNumber = null;
-            if ($this->usingReviewTerms()) {
-                $this->reviewNumbers ??= ReviewInvoiceNumbers::fromLocalStorage();
-                $reviewNumber = $this->reviewNumbers->next('LT', $company === 'PLAW' ? 'PL' : 'LDR',
-                    $period['issue_date_iso'], $testTo !== '');
-            }
-            $document = $this->enrollmentDocument($company, $invoice, $period, $reviewNumber ?? $registered['number'] ?? null, $reissue);
-            $document['logo_data_uri'] = $logo;
-            $number = $document['number'];
-            $files = [
-                "{$number}.pdf" => $renderer->render($document),
-                "{$number} backup.xlsx" => $this->enrollmentBackup($company, $invoice, $period, $number),
-            ];
-
-            if ($saveDir !== '') {
-                $this->saveFiles($saveDir, $files);
-            }
-            if ($testTo !== '') {
-                $allSent = $this->sendTest($company, $document, $files, $period, $testTo, $reissue) && $allSent;
-            } elseif ($live) {
-                $allSent = $this->sendLive($company, $document, $files, $period, $azure, $registered, $invoice['total_cents'], $reissue) && $allSent;
-            }
+        if ($live && !$this->shouldSend('LDR', $period, $reissue)) {
+            return true;
+        }
+        if ($live && !$reissue && $this->hasLegacyDelivery($period)) {
+            throw new RuntimeException('A prior invoice or early send exists for this period. Use --reissue to replace it under the cleared-month policy.');
         }
 
-        return $allSent;
+        $registered = $live ? $this->registerNumber('LDR', $period) : null;
+        $reviewNumber = null;
+        if ($this->usingReviewTerms()) {
+            $this->reviewNumbers ??= ReviewInvoiceNumbers::fromLocalStorage();
+            $reviewNumber = $this->reviewNumbers->next('LT', 'LDR', $period['issue_date_iso'], $testTo !== '');
+        }
+        $document = $this->enrollmentDocument($programs, $period, $reviewNumber ?? $registered['number'] ?? null, $reissue);
+        $document['logo_data_uri'] = $this->logoDataUri();
+        $number = $document['number'];
+        $files = [
+            "{$number}.pdf" => (new InvoicePdf($this->pdfWorkDir()))->render($document),
+            "{$number} backup.xlsx" => $this->enrollmentBackup($programs, $period, $number),
+        ];
+
+        if ($saveDir !== '') {
+            $this->saveFiles($saveDir, $files);
+        }
+        if ($testTo !== '') {
+            return $this->sendTest('LDR', $document, $files, $period, $testTo, $reissue);
+        }
+        if ($live) {
+            $totalCents = array_sum(array_column($programs, 'total_cents'));
+            return $this->sendLive('LDR', $document, $files, $period, $azure, $registered, $totalCents, $reissue);
+        }
+
+        return true;
     }
 
     /** @param array<string, string> $files */
@@ -598,7 +596,7 @@ class GenerateLendingTowerInvoices extends Command
         $e = static fn ($value): string => htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
         $notice = $testNotice === null ? '' : '<p><strong>TEST</strong> ' . $e($testNotice) . '</p>';
         $replacement = $reissue
-            ? '<p>The reissued LDR and Progress Law invoices together replace any earlier Lending Tower invoice for this billing period.</p>'
+            ? '<p>This reissued combined invoice replaces the earlier Lending Tower invoice for this billing period.</p>'
             : '';
 
         return $notice . '<p>Hello,</p>'
