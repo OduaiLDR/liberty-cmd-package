@@ -22,4 +22,4 @@ php artisan reports:generate-lending-tower-invoices --month=2026-10 --reissue
 php artisan reports:generate-lending-tower-invoices --month=2026-11 --reissue
 ```
 
-The review and live emails for `--reissue` use the standard invoice wording and attach the invoice PDF only. The backup workbook is available through `--save` and in the live archive. A completed reissue is skipped on retry. If delivery is uncertain, verify with the mailbox before recovering the recorded attempt.
+The review and live emails for `--reissue` use the standard invoice wording and attach the invoice PDF and its Excel backup. A completed reissue is skipped on retry. If delivery is uncertain, verify with the mailbox before recovering the recorded attempt.
