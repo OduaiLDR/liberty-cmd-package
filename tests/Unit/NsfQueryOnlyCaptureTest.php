@@ -58,6 +58,8 @@ final class NsfQueryOnlyCaptureTest extends TestCase
             public function runningUnitTests(): bool { return true; }
         };
         Container::setInstance($this->app);
+        $this->setRoster(['ldr' => [self::ROSTERED], 'plaw' => [self::ROSTERED]]);
+
         Log::swap(new NullLogger);
         foreach (['PAYROLL_NSF_QUERY_ONLY' => '1', 'PAYROLL_NSF_STRUCTURED_CAPTURE' => '0',
             'PAYROLL_CAPTURE_CUSTOMER_SERVICE_CONTEXT' => '1', 'PAYROLL_COMMISSION_RUN_ID' => self::RUN_ID] as $key => $value) {
@@ -110,17 +112,12 @@ final class NsfQueryOnlyCaptureTest extends TestCase
             'ldr' => [self::ROSTERED, self::LDR_ZERO],
             'plaw' => [self::PLAW_ROSTERED, self::PLAW_ZERO],
         ];
-        $sql = new RecordingSqlServerConnector([
-            '/FROM dbo\.TblCommissionRoster/i' => static fn (string $sql, array $params): array => [
-                'success' => true,
-                'data' => array_map(static fn (string $agent): array => ['Agent' => $agent], $rosters[$params[1]]),
-            ],
-            '/FROM TblEmployees/i' => ['success' => true, 'data' => [
-                ['Employee_Name' => self::LDR_ZERO, 'Location' => 'A'],
-                ['Employee_Name' => self::PLAW_ZERO, 'Location' => 'B'],
-                ['Employee_Name' => self::ROSTERED, 'Location' => 'Z'],
-            ]],
+        $this->setRoster($rosters, [
+            strtoupper(self::LDR_ZERO) => ['location' => 'A', 'company' => ''],
+            strtoupper(self::PLAW_ZERO) => ['location' => 'B', 'company' => ''],
+            strtoupper(self::ROSTERED) => ['location' => 'Z', 'company' => ''],
         ]);
+        $sql = new RecordingSqlServerConnector;
         $sourceRows = ['ldr' => [], 'plaw' => []];
         foreach ($rosters as $source => [$rosteredAgent]) {
             $startId = $source === 'ldr' ? 1000 : 2000;
@@ -272,7 +269,7 @@ final class NsfQueryOnlyCaptureTest extends TestCase
         self::assertSame($legacyLeadership, $leader->buildPayrollReviewNsfStructuredSnapshot(self::PERIOD, self::RUN_ID, $envelope));
     }
 
-    public function test_structured_leadership_preserves_both_fallback_rosters_on_an_empty_month(): void
+    public function test_structured_leadership_preserves_both_aurora_rosters_on_an_empty_month(): void
     {
         $sql = new RecordingSqlServerConnector;
         [$code, $output] = $this->runNsf($sql, [], ['--no-email' => true, '--structured-shadow' => true]);
@@ -284,7 +281,7 @@ final class NsfQueryOnlyCaptureTest extends TestCase
         $names = [];
         foreach ($artifacts as $artifact) {
             $capture = $artifact['context']['nsfStructuredCapture'];
-            self::assertSame('fallback', $capture['rosterBasis']);
+            self::assertSame('managed', $capture['rosterBasis']);
             self::assertSame([], $capture['contacts']);
             self::assertNotEmpty($capture['agents']);
             self::assertSame([true], array_values(array_unique(array_column($capture['agents'], 'onRoster'))));
@@ -448,9 +445,7 @@ final class NsfQueryOnlyCaptureTest extends TestCase
 
     public function test_structured_leadership_fails_closed_on_incomplete_or_inconsistent_evidence(): void
     {
-        $sql = new RecordingSqlServerConnector([
-            '/FROM dbo\.TblCommissionRoster/i' => ['success' => true, 'data' => [['Agent' => self::ROSTERED]]],
-        ]);
+        $sql = new RecordingSqlServerConnector;
         $rows = [$this->sourceRow(10, self::ROSTERED, '2098-02-05')];
         [$code, $output] = $this->runNsf($sql, ['ldr' => $rows, 'plaw' => $rows], ['--no-email' => true, '--structured-shadow' => true]);
         self::assertSame(0, $code, $output);
@@ -718,6 +713,15 @@ final class NsfQueryOnlyCaptureTest extends TestCase
         }
     }
 
+    private function setRoster(array $members, array $employees = []): void
+    {
+        $reader = $this->createStub(\Cmd\Reports\Services\CommissionRosterProvider::class);
+        $reader->method('read')->willReturnCallback(static fn (string $reportType, string $source) => [
+            'agents' => $members[$source], 'employees' => $employees,
+        ]);
+        $this->app->instance(\Cmd\Reports\Services\CommissionRosterProvider::class, $reader);
+    }
+
     private function runNsf(DBConnector $sql, array $sourceRows, array $options, string $source = 'both'): array
     {
         $command = new class($sql, $sourceRows) extends GenerateNSFCommissionReport {
@@ -745,10 +749,7 @@ final class NsfQueryOnlyCaptureTest extends TestCase
 
     private function assertQueryOnlySideEffects(RecordingSqlServerConnector $sql): void
     {
-        self::assertNotEmpty($sql->calls);
-        foreach ($sql->calls as $call) {
-            self::assertMatchesRegularExpression('/^\s*SELECT\b/i', $call['sql']);
-        }
+        self::assertSame([], $sql->calls, 'A query-only NSF report reads its directory from Aurora.');
         self::assertSame('original', file_get_contents($this->root . '/app/commission-snapshots/2098-01/nsf/prior.xlsx'));
         $temp = $this->root . '/app/payroll-nsf-query-tmp/' . self::RUN_ID;
         self::assertSame([], is_dir($temp) ? array_diff(scandir($temp), ['.', '..']) : []);

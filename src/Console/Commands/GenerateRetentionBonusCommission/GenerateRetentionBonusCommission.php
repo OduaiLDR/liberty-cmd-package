@@ -286,39 +286,9 @@ class GenerateRetentionBonusCommission extends Command
             )));
             sort($agentNames, SORT_STRING | SORT_FLAG_CASE);
 
-            // Jacob, 2026-09-03: "the summary names come from the roster. And anyone we have data
-            // for that is not on the roster is listed separately."
-            //
-            // Until now the summary was keyed on RETENTION_AGENT — the CRM userfield, verbatim —
-            // so whatever someone typed into the CRM became a summary row. That is how "Andrea
-            // MendozE" appeared as its own agent. The roster decides the summary now.
-            //
-            // fromRoster() returns null when the roster is empty OR unreachable, and the two are
-            // worth separating: this report has no built-in agent list to fall back on, so a broken
-            // roster would otherwise mean emailing a blank summary. Null keeps the previous
-            // CRM-derived behaviour and warns, which is wrong-but-familiar rather than silently empty.
-            $rosterAgents = CommissionRosterProvider::fromRoster($sql, 'retention', $source);
-            if ($rosterAgents !== null) {
-                $rosterAgents = RetentionAgentIdentity::canonicalizeNames($rosterAgents);
-            }
-            if ($rosterAgents === null) {
-                $this->warn(
-                    "[WARN] [$display] The retention roster in Azure (dbo.TblCommissionRoster) is empty or "
-                    . 'unreachable. Falling back to the CRM agent names — the summary is NOT roster-driven '
-                    . 'for this run. Check that the Commission Review roster is mirroring to Azure.'
-                );
-                Log::warning("GenerateRetentionBonusCommission[$display]: retention roster unavailable; summary fell back to CRM names.");
-            } else {
-                $this->info("[INFO] [$display] Roster agents: " . count($rosterAgents));
-            }
-
-            // The employee lookup has to cover roster members too, not just people with data —
-            // a roster member with no retention activity this month still needs their company
-            // checked and still belongs on the summary at $0.
-            $employeeLookupNames = $rosterAgents === null
-                ? $agentNames
-                : array_values(array_unique(array_merge($agentNames, $rosterAgents)));
-            $employeeMap = $this->fetchEmployeeMap($sql, $employeeLookupNames);
+            $roster = app(CommissionRosterProvider::class)->read('retention', $source, $agentNames);
+            $rosterAgents = RetentionAgentIdentity::canonicalizeNames($roster['agents']);
+            $employeeMap = $roster['employees'];
 
             // Jacob, 2026-09-04: "The email body should follow the same sorting order" —
             // Location, Company, Agent. Attach each earner's location/company so the shared
@@ -396,7 +366,7 @@ class GenerateRetentionBonusCommission extends Command
                 if ($this->option('no-email')) {
                     $this->info("[INFO] [$display] --no-email set; skipping email send.");
                 } else {
-                    $this->sendReport($sql, $files, $display, $unassigned, $rosterAgents === null);
+                    $this->sendReport($sql, $files, $display, $unassigned, false);
                     foreach ($files as $f) {
                         if (file_exists($f['path'])) {
                             @unlink($f['path']);
@@ -897,26 +867,6 @@ class GenerateRetentionBonusCommission extends Command
         });
 
         return $unassigned;
-    }
-
-    private function fetchEmployeeMap(DBConnector $sql, array $agents): array
-    {
-        if (empty($agents)) {
-            return [];
-        }
-        $list = implode(',', array_map(fn ($a) => "'" . str_replace("'", "''", $a) . "'", $agents));
-        $res  = $sql->querySqlServer(
-            "SELECT Employee_Name, Location, Company FROM TblEmployees WHERE Employee_Name IN ($list)"
-        );
-        $map = [];
-        foreach ($res['data'] ?? [] as $row) {
-            $name       = strtoupper((string) ($row['Employee_Name'] ?? $row['employee_name'] ?? ''));
-            $map[$name] = [
-                'location' => (string) ($row['Location'] ?? $row['location'] ?? ''),
-                'company' => (string) ($row['Company'] ?? $row['company'] ?? ''),
-            ];
-        }
-        return $map;
     }
 
     protected function initSnowflake(string $source): DBConnector { return DBConnector::fromEnvironment($source); }

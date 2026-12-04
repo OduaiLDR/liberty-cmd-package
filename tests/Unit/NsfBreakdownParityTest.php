@@ -8,7 +8,6 @@ use App\Services\CommissionBreakdownService;
 use Cmd\Reports\Console\Commands\GenerateNSFCommissionReport\GenerateNSFCommissionReport;
 use Cmd\Reports\Console\Commands\GenerateRetentionManagerCommission\GenerateRetentionManagerCommission;
 use Cmd\Reports\Services\DBConnector;
-use Cmd\Reports\Tests\Support\RecordingSqlServerConnector;
 use Cmd\Reports\Tests\TestCase;
 use ReflectionMethod;
 
@@ -23,7 +22,7 @@ final class NsfBreakdownParityTest extends TestCase
                 'NSF_RECOUP_DATE' => '2098-01-02', 'CLEARED_DATE' => $i < $clears ? '2098-01-03' : null];
             $command = new GenerateNSFCommissionReport;
             $summary = (new ReflectionMethod($command, 'buildCommissionRows'))->invoke($command,
-                $rows, ['Synthetic Agent'], new RecordingSqlServerConnector)[0];
+                $rows, ['Synthetic Agent'], [])[0];
             $detail = (new ReflectionMethod(CommissionBreakdownService::class, 'nsfFromRows'))->invoke(null,
                 'ldr', '2098-01-01', '2098-01-31', ' Synthetic   Agent ', $rows);
             $this->assertSame($expectedRate, (float) $summary['rate']);

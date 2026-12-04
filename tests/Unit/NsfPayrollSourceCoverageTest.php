@@ -6,7 +6,6 @@ namespace Cmd\Reports\Tests\Unit;
 
 use Cmd\Reports\Console\Commands\GenerateNSFCommissionReport\GenerateNSFCommissionReport;
 use Cmd\Reports\Services\PayrollCommissionResultSnapshot;
-use Cmd\Reports\Tests\Support\RecordingSqlServerConnector;
 use Cmd\Reports\Tests\TestCase;
 use ReflectionMethod;
 
@@ -50,7 +49,7 @@ final class NsfPayrollSourceCoverageTest extends TestCase
             ];
         }
         $priced = (new ReflectionMethod(GenerateNSFCommissionReport::class, 'buildCommissionRows'))
-            ->invoke(new GenerateNSFCommissionReport, $data, ['Roster Agent', 'Unrostered Agent'], new RecordingSqlServerConnector);
+            ->invoke(new GenerateNSFCommissionReport, $data, ['Roster Agent', 'Unrostered Agent'], []);
         $payloads = $this->payloads($priced);
         $this->assertSame(3.0, $priced[0]['rate']);
         $this->assertSame(153.0, $priced[0]['commission']);

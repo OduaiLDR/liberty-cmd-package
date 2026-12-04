@@ -7,7 +7,6 @@ namespace Cmd\Reports\Tests\Unit;
 use Cmd\Reports\Console\Commands\GenerateNSFCommissionReport\Formatter;
 use Cmd\Reports\Console\Commands\GenerateNSFCommissionReport\GenerateNSFCommissionReport;
 use Cmd\Reports\Console\Commands\GenerateRetentionManagerCommission\GenerateRetentionManagerCommission;
-use Cmd\Reports\Tests\Support\RecordingSqlServerConnector;
 use Cmd\Reports\Tests\TestCase;
 use Illuminate\Container\Container;
 use Illuminate\Support\Facades\Log;
@@ -44,7 +43,7 @@ final class NsfEmptySnapshotTest extends TestCase
             $load = new ReflectionMethod($manager, 'loadNsfCommissionRowsFromXlsx');
             $paths = new ReflectionMethod($manager, 'defaultNsfSnapshotPaths');
             $buildSummary = new ReflectionMethod($nsf, 'buildCommissionRows');
-            $summary = $buildSummary->invoke($nsf, [], ['Synthetic Agent'], new RecordingSqlServerConnector);
+            $summary = $buildSummary->invoke($nsf, [], ['Synthetic Agent'], []);
             $this->assertCount(1, $summary);
             $this->assertEquals(0, $summary[0]['commission']);
             $this->assertEquals(0, $summary[0]['assignments']);

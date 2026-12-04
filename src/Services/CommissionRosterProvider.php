@@ -2,185 +2,95 @@
 
 namespace Cmd\Reports\Services;
 
-use Illuminate\Support\Facades\Log;
+use Aws\RDSDataService\RDSDataServiceClient;
+use InvalidArgumentException;
+use RuntimeException;
 
-/**
- * Reads the NSF / Retention roster that Rama manages in the Commission Review app.
- *
- * The app (CMD_PAYROLL_REVIEW lambda) mirrors its roster into Azure SQL
- * (CommissionDatabase.dbo.TblCommissionRoster) on every roster change, so the generators can read it
- * with the SQL Server connection they already hold — no Aurora credentials and no extra HTTP hop.
- *
- * SAFETY: these are payroll reports. If the roster table is missing, unreachable, or has no rows for
- * this report/source, we fall back to the command's hard-coded agent list and log it. A roster
- * problem must never silently empty a payroll report.
- *
- * Source semantics: rows are tagged 'ldr', 'plaw' or 'both'; a report for a given source gets the
- * rows for that source plus the 'both' rows (some agents legitimately appear on both reports).
- */
 class CommissionRosterProvider
 {
-    private const TABLE = 'TblCommissionRoster';
+    public function __construct(private readonly ?RDSDataServiceClient $client = null) {}
 
-    /**
-     * @param DBConnector $sql        A SQL Server-connected DBConnector.
-     * @param string      $reportType 'nsf' | 'retention'
-     * @param string      $source     'ldr' | 'plaw'
-     * @param array       $fallback   The command's hard-coded agent list.
-     * @return array Agent names to include on the report.
-     */
-    public static function agents(DBConnector $sql, string $reportType, string $source, array $fallback): array
+    /** Read assignments and employee metadata in one Aurora snapshot, including earners outside the roster. */
+    public function read(string $reportType, string $source, array $earners = []): array
     {
-        $reportType = strtolower(trim($reportType));
-        $source     = strtolower(trim($source));
-
-        // The roster is AUTHORITATIVE when it has rows for this report/source: it decides who is
-        // on the report, and it must be able to take someone OFF. This used to UNION with the
-        // built-in list so a stale mirror could never shrink a report — but a union can only ever
-        // add, so removals never took effect. Anthony Clark is a manager and was taken off the NSF
-        // roster; he kept appearing on both NSF reports because he is also in the built-in list.
-        //
-        // The safety net stays where it belongs: an empty or unreachable roster means the mirror is
-        // broken, not that nobody gets paid, so that case falls back and says so loudly.
-        $agents = self::fromRoster($sql, $reportType, $source);
-
-        if ($agents === null) {
-            Log::warning(
-                "CommissionRosterProvider: roster for {$reportType}/{$source} is EMPTY or unreachable — falling back to "
-                . 'the built-in agent list. The Commission Review roster is not reaching Azure (dbo.' . self::TABLE
-                . '); check the payroll-review roster mirror before trusting this report.'
-            );
-            return $fallback;
+        if (!in_array($reportType, ['retention', 'nsf'], true) || !in_array($source, ['ldr', 'plaw'], true)) {
+            throw new InvalidArgumentException('Invalid payroll roster scope.');
         }
-
-        $dropped = array_values(array_diff(
-            array_map([self::class, 'nameKey'], self::mergeUnique($fallback, [])),
-            array_map([self::class, 'nameKey'], $agents)
-        ));
-        Log::info(
-            'CommissionRosterProvider: ' . $reportType . '/' . $source . ' - ' . count($agents)
-            . ' agents from the roster (built-in list has ' . count($fallback) . '; '
-            . count($dropped) . ' built-in name(s) not on the roster and therefore excluded'
-            . ($dropped === [] ? '' : ': ' . implode(', ', $dropped)) . ').'
-        );
-
-        return $agents;
+        $cluster = config('commission-roster.cluster_arn');
+        $secret = config('commission-roster.secret_arn');
+        $database = config('commission-roster.database');
+        if (!$cluster || !$secret || !$database) {
+            throw new RuntimeException('The Aurora payroll roster connection is not configured.');
+        }
+        $client = $this->client ?? new RDSDataServiceClient(['version' => 'latest', 'region' => config('commission-roster.region')]);
+        $response = $client->executeStatement([
+            'resourceArn' => $cluster, 'secretArn' => $secret, 'database' => $database,
+            'formatRecordsAs' => 'JSON',
+            'sql' => <<<'SQL'
+                WITH assignments AS (
+                    SELECT legacy_employee_pk FROM cmd_review.payroll_review_rosters
+                    WHERE active AND report_kind = :kind AND source IN (:company, 'both')
+                )
+                SELECT e.employee_name, e.location, e.company, a.legacy_employee_pk IS NOT NULL AS assigned
+                FROM cmd_review.employees e FULL JOIN assignments a USING (legacy_employee_pk)
+                WHERE a.legacy_employee_pk IS NOT NULL OR (
+                    e.term_date IS NULL AND lower(btrim(e.employee_name)) IN
+                    (SELECT lower(btrim(value)) FROM jsonb_array_elements_text(CAST(:earners AS jsonb)))
+                )
+                ORDER BY e.employee_name, e.legacy_employee_pk
+                SQL,
+            'parameters' => [
+                ['name' => 'kind', 'value' => ['stringValue' => $reportType]],
+                ['name' => 'company', 'value' => ['stringValue' => $source]],
+                ['name' => 'earners', 'value' => ['stringValue' => json_encode(array_values(array_unique($earners)), JSON_THROW_ON_ERROR)]],
+            ],
+        ]);
+        return self::fromRows(json_decode($response['formattedRecords'], true, flags: JSON_THROW_ON_ERROR));
     }
 
-    /**
-     * The roster names for one report/source, or NULL when the roster is unreachable or has no
-     * rows at all.
-     *
-     * Callers that need to TELL THOSE APART use this instead of agents(). Retention Bonus is the
-     * case in point: it has no built-in agent list to fall back to, so "the roster says nobody"
-     * and "the roster is broken" would otherwise both render as an empty report. Returning null
-     * lets it keep its current CRM-derived behaviour and warn, instead of emailing a blank summary.
-     *
-     * @param string $reportType 'nsf' | 'retention'
-     * @param string $source     'ldr' | 'plaw'
-     * @return array<int,string>|null
-     */
-    public static function fromRoster(DBConnector $sql, string $reportType, string $source): ?array
+    public static function fromRows(array $rows): array
     {
-        $reportType = strtolower(trim($reportType));
-        $source     = strtolower(trim($source));
-
-        try {
-            $res = $sql->querySqlServer(
-                'SELECT Agent FROM dbo.' . self::TABLE . "
-                 WHERE Report_Type = ? AND (Source = ? OR Source = 'both')
-                 ORDER BY Agent",
-                [$reportType, $source]
-            );
-
-            if (($res['success'] ?? false) !== true) {
-                Log::info(
-                    "CommissionRosterProvider: roster query failed for {$reportType}/{$source}.",
-                    ['error' => $res['error'] ?? '']
-                );
-                return null;
+        $members = $employees = [];
+        foreach ($rows as $row) {
+            $name = trim((string) ($row['employee_name'] ?? ''));
+            $key = self::nameKey($name);
+            if ($key === '') {
+                throw new RuntimeException('A payroll roster assignment is missing its Aurora employee.');
             }
-
-            $agents = [];
-            foreach ($res['data'] ?? [] as $row) {
-                $name = trim((string) ($row['Agent'] ?? $row['agent'] ?? ''));
-                if ($name !== '') {
-                    $agents[] = $name;
+            $employees[$key][] = $row;
+            if ($row['assigned']) {
+                if (isset($members[$key])) {
+                    throw new RuntimeException("Multiple Aurora assignments have the same payroll report name: {$name}.");
                 }
+                $members[$key] = $row;
             }
-            $agents = self::mergeUnique($agents, []);
-
-            return $agents === [] ? null : $agents;
-        } catch (\Throwable $e) {
-            Log::warning('CommissionRosterProvider: lookup failed.', ['ex' => $e->getMessage()]);
-            return null;
         }
+        $directory = [];
+        foreach ($employees as $key => $matches) {
+            // A report assignment supplies an exact employee ID. Off-roster metadata must be unambiguous.
+            $row = $members[$key] ?? (count($matches) === 1 ? $matches[0] : null);
+            if ($row !== null) {
+                $directory[strtoupper(trim($row['employee_name']))] = [
+                    'location' => (string) $row['location'], 'company' => (string) $row['company'],
+                ];
+            }
+        }
+        return ['agents' => array_map('trim', array_column($members, 'employee_name')), 'employees' => $directory];
     }
 
-    // NOTE: a rosterSources()/sourceFor() pair briefly lived here to judge the company-mismatch
-    // flag against each agent's own roster source, so that anyone rostered to "both" never flagged.
-    // Removed on 2026-09-04 — it silenced Jacob's own examples (Katherine Caceres with a Progress
-    // Law company on the LDR report, Lucas Wright the other way round; both are rostered "both").
-    // The flag is judged against the report/page brand instead. Do not reintroduce it without
-    // checking those two cases still show.
-
-    /**
-     * True when $name is on $roster, comparing case- and space-insensitively.
-     *
-     * @param array<int,string> $roster
-     */
     public static function isOnRoster(array $roster, string $name): bool
     {
         $key = self::nameKey($name);
-        if ($key === '') {
-            return false;
-        }
-        foreach ($roster as $rosterName) {
-            if (self::nameKey((string) $rosterName) === $key) {
+        foreach ($roster as $member) {
+            if ($key !== '' && $key === self::nameKey($member)) {
                 return true;
             }
         }
-
         return false;
     }
 
-    /**
-     * Case/space-insensitive union that keeps the first-seen spelling.
-     *
-     * @param array<int,string> $primary   Names that win on spelling (built-in list).
-     * @param array<int,string> $secondary Additional names (the Azure roster mirror).
-     * @return array<int,string>
-     */
-    private static function mergeUnique(array $primary, array $secondary): array
-    {
-        $out = [];
-        $seen = [];
-        foreach ([$primary, $secondary] as $list) {
-            foreach ($list as $name) {
-                $clean = trim((string) $name);
-                if ($clean === '') {
-                    continue;
-                }
-                $key = self::nameKey($clean);
-                if (isset($seen[$key])) {
-                    continue;
-                }
-                $seen[$key] = true;
-                $out[] = $clean;
-            }
-        }
-        sort($out, SORT_NATURAL | SORT_FLAG_CASE);
-
-        return $out;
-    }
-
-    /**
-     * Comparison key for an agent name. The roster and the built-in lists are maintained by
-     * different people and disagree on casing and spacing, so every name comparison in this
-     * class goes through here.
-     */
     private static function nameKey(string $name): string
     {
-        return strtolower(trim((string) preg_replace('/\s+/', ' ', trim($name))));
+        return strtolower(trim((string) preg_replace('/\s+/', ' ', $name)));
     }
 }

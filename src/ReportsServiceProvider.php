@@ -317,6 +317,7 @@ class ReportsServiceProvider extends ServiceProvider
 
     public function register()
     {
+        $this->mergeConfigFrom(__DIR__ . '/../config/commission-roster.php', 'commission-roster');
         $inspectPath = 'api/internal/prospect-lists/*/inspect';
         $this->app['config']->push('telescope.ignore_paths', $inspectPath);
         $this->app['config']->push('debugbar.except', $inspectPath);

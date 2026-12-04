@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Cmd\Reports\Tests\Unit;
 
 use Cmd\Reports\Console\Commands\GenerateNSFCommissionReport\GenerateNSFCommissionReport;
-use Cmd\Reports\Tests\Support\RecordingSqlServerConnector;
 use Cmd\Reports\Tests\TestCase;
 use ReflectionMethod;
 
@@ -25,7 +24,7 @@ final class NsfClearedPaymentTierTest extends TestCase
             ];
         }
         $method = new ReflectionMethod(GenerateNSFCommissionReport::class, 'buildCommissionRows');
-        return $method->invoke(new GenerateNSFCommissionReport, $data, [$agent], new RecordingSqlServerConnector)[0];
+        return $method->invoke(new GenerateNSFCommissionReport, $data, [$agent], [])[0];
     }
 
     public function test_50_51_100_101_clear_boundaries_do_not_use_the_150_actions(): void

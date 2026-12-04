@@ -171,15 +171,13 @@ class CommissionAgentIdentityTest extends TestCase
         $data = array_fill(0, 50, $recovered('ALICE SMITH'));
         $data[] = $recovered(" Alice \t Smith ");
         $data[] = $recovered('BOB JONES');
-        $sql = new RecordingSqlServerConnector([
-            '/SELECT Employee_Name/' => ['success' => true, 'data' => [
-                ['Employee_Name' => 'ALICE SMITH', 'Location' => 'Jordan', 'Company' => 'Lending Tower'],
-                ['Employee_Name' => 'Bob Jones', 'Location' => 'Guatemala', 'Company' => 'Liberty Debt Relief'],
-            ]],
-        ]);
+        $employees = [
+            'ALICE SMITH' => ['location' => 'Jordan', 'company' => 'Lending Tower'],
+            'BOB JONES' => ['location' => 'Guatemala', 'company' => 'Liberty Debt Relief'],
+        ];
         $method = new ReflectionMethod(GenerateNSFCommissionReport::class, 'buildCommissionRows');
         $rows = $method->invoke(new GenerateNSFCommissionReport, $data,
-            ['Alice Smith', 'Bob Jones', 'ALICE SMITH', " Alice \t Smith ", 'BOB JONES', ' '], $sql);
+            ['Alice Smith', 'Bob Jones', 'ALICE SMITH', " Alice \t Smith ", 'BOB JONES', ' '], $employees);
 
         $this->assertCount(2, $rows);
         $this->assertSame('Alice Smith', $rows[0]['agent']);

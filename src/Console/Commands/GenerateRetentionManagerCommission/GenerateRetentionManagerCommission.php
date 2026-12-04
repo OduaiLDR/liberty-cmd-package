@@ -972,50 +972,17 @@ class GenerateRetentionManagerCommission extends Command
     /** @var array<int,string>|null Resolved once per run — the roster is read over the network. */
     private ?array $anthonyRosterCache = null;
 
-    /**
-     * The NSF agents Anthony is paid on, taken from the same Azure roster the NSF Commission
-     * reports read (dbo.TblCommissionRoster, report type 'nsf').
-     *
-     * His sheet spans LDR and Progress Law, so both sources are queried and merged.
-     * fromRoster()'s filter is `Source = ? OR Source = 'both'` — passing 'both' as the source
-     * therefore matches ONLY rows literally tagged 'both', not "either brand", which would drop
-     * every per-brand agent and pay him on a handful of names.
-     *
-     * Order is preserved from the template Jacob signed off: names already in
-     * ANTHONY_NSF_ROSTER keep their position, anyone the roster has since added is appended.
-     * On an empty or unreachable roster this falls back to the template and says so loudly —
-     * a silent fallback would look like a valid short roster and underpay him.
-     *
-     * @return array<int,string>
-     */
+    /** Preserve statement ordering using the template, with membership from the captured or Aurora roster. */
     private function anthonyNsfRoster(): array
     {
         if ($this->anthonyRosterCache !== null) {
             return $this->anthonyRosterCache;
         }
 
-        $roster = null;
-        try {
-            $sql = $this->initSqlServer('ldr');
-            foreach (['ldr', 'plaw'] as $source) {
-                $names = CommissionRosterProvider::fromRoster($sql, 'nsf', $source);
-                if ($names !== null) {
-                    $roster = array_merge($roster ?? [], $names);
-                }
-            }
-        } catch (\Throwable $e) {
-            Log::warning('GenerateRetentionManagerCommission: NSF roster lookup failed: ' . $e->getMessage());
-        }
-
-        if ($roster === null || $roster === []) {
-            $this->reportWarn(
-                '[WARN] [Anthony - NSF Team Leader] The NSF roster in Azure (dbo.TblCommissionRoster) '
-                . 'is empty or unreachable. Falling back to the built-in agent list — this run is NOT '
-                . 'roster-driven and the commission total may be wrong.'
-            );
-            Log::warning('GenerateRetentionManagerCommission: NSF roster unavailable; fell back to the built-in agent list.');
-
-            return $this->anthonyRosterCache = self::ANTHONY_NSF_ROSTER;
+        $roster = [];
+        $provider = app(CommissionRosterProvider::class);
+        foreach (['ldr', 'plaw'] as $source) {
+            $roster = array_merge($roster, $provider->read('nsf', $source)['agents']);
         }
 
         $remaining = [];

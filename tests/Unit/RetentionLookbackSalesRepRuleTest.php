@@ -51,6 +51,11 @@ final class RetentionLookbackSalesRepRuleTest extends TestCase
             public function runningUnitTests(): bool { return true; }
         };
         Container::setInstance($app);
+        $reader = $this->createStub(\Cmd\Reports\Services\CommissionRosterProvider::class);
+        $reader->method('read')->willReturn(['agents' => ['Named Retention'], 'employees' => [
+            'NAMED RETENTION' => ['location' => 'Jordan', 'company' => 'Liberty Debt Relief'],
+        ]]);
+        $app->instance(\Cmd\Reports\Services\CommissionRosterProvider::class, $reader);
         Log::swap(new NullLogger);
         $old = [];
         foreach (['PAYROLL_LOOKBACK_QUERY_ONLY', 'PAYROLL_CAPTURE_CUSTOMER_SERVICE_CONTEXT', 'PAYROLL_COMMISSION_RUN_ID'] as $key) $old[$key] = getenv($key);
@@ -234,8 +239,6 @@ final class SalesRepRuleConnector extends DBConnector
             str_starts_with($sql, 'SELECT CID') => [['CID' => '102', 'pts' => 6]],
             str_starts_with($sql, 'SELECT LLG_ID, Agent') => array_map(static fn ($id): array => ['LLG_ID' => $id, 'Agent' => 'Alice Sales'], $params),
             str_starts_with($sql, 'SELECT PK, Employee_Name') => [['PK' => 701, 'Employee_Name' => 'Alice Sales']],
-            str_starts_with($sql, 'SELECT Agent FROM') => [['Agent' => 'Named Retention']],
-            str_starts_with($sql, 'SELECT Employee_Name') => [['Employee_Name' => 'Named Retention', 'Location' => 'Jordan', 'Company' => 'Liberty Debt Relief']],
             default => [],
         };
 

@@ -54,6 +54,15 @@ final class RetentionQueryOnlyCaptureTest extends TestCase
             public function runningUnitTests(): bool { return true; }
         };
         Container::setInstance($this->app);
+        $reader = $this->createStub(\Cmd\Reports\Services\CommissionRosterProvider::class);
+        $reader->method('read')->willReturnCallback(static fn (string $kind, string $source) => [
+            'agents' => [$source === 'ldr' ? 'LDR Same Day' : 'PLAW Earlier Day'],
+            'employees' => [
+                'LDR SAME DAY' => ['location' => 'A', 'company' => 'Liberty Debt Relief'],
+                'PLAW EARLIER DAY' => ['location' => 'B', 'company' => 'Progress Law'],
+            ],
+        ]);
+        $this->app->instance(\Cmd\Reports\Services\CommissionRosterProvider::class, $reader);
         Log::swap(new NullLogger);
 
         foreach ([
@@ -93,6 +102,24 @@ final class RetentionQueryOnlyCaptureTest extends TestCase
         }
         rmdir($this->root);
         parent::tearDown();
+    }
+
+    public function test_regular_summary_includes_an_aurora_member_with_no_activity_once(): void
+    {
+        $reader = $this->createStub(\Cmd\Reports\Services\CommissionRosterProvider::class);
+        $reader->method('read')->willReturn(['agents' => ['Assigned With No Activity'], 'employees' => []]);
+        $this->app->instance(\Cmd\Reports\Services\CommissionRosterProvider::class, $reader);
+        foreach ($this->capturePair() as $artifact) {
+            $book = IOFactory::load($artifact['path']);
+            try {
+                $sheet = $book->getSheetByName('Commission Summary');
+                $rows = array_filter($sheet->toArray(), static fn (array $row) => $row[0] === 'Assigned With No Activity');
+                self::assertCount(1, $rows);
+                self::assertEquals(0, (float) reset($rows)[5]);
+            } finally {
+                $book->disconnectWorksheets();
+            }
+        }
     }
 
     public function test_same_run_workbooks_and_structured_rows_give_the_same_rama_and_nick_snapshots(): void
@@ -705,15 +732,7 @@ final class RetentionShadowTestConnector extends DBConnector
 
     public function querySqlServer(string $sql, array $params = []): array
     {
-        if (str_starts_with($sql, 'SELECT Agent FROM dbo.TblCommissionRoster')) {
-            // Keep most employees outside the roster to exercise the leadership cohort independently.
-            $data = [['Agent' => $params[1] === 'ldr' ? 'LDR Same Day' : 'PLAW Earlier Day']];
-        } elseif (str_starts_with($sql, 'SELECT Employee_Name, Location, Company FROM TblEmployees')) {
-            $data = [
-                ['Employee_Name' => 'LDR Same Day', 'Location' => 'A', 'Company' => 'Liberty Debt Relief'],
-                ['Employee_Name' => 'PLAW Earlier Day', 'Location' => 'B', 'Company' => 'Progress Law'],
-            ];
-        } elseif (str_starts_with($sql, 'SELECT Period_Start, Agent, Tier') && str_contains($sql, 'TblRetentionCommissionTiers')) {
+        if (str_starts_with($sql, 'SELECT Period_Start, Agent, Tier') && str_contains($sql, 'TblRetentionCommissionTiers')) {
             $data = [['Period_Start' => '2098-01-01', 'Agent' => 'Outside Month Paid', 'Tier' => 1]];
         } elseif (str_starts_with($sql, 'SELECT e.LLG_ID, e.Tranche, ts.Payment_Date')) {
             $data = [];

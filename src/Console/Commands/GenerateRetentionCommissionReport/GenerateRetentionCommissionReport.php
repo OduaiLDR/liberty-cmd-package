@@ -277,41 +277,14 @@ class GenerateRetentionCommissionReport extends Command
             // This source job must include every actual retention agent. Aurora
             // Payroll Review performs the authoritative roster eligibility check;
             // a hard-coded list here would hide valid people before that check.
-            $agentsByKey = [];
-            foreach ($rows as $row) {
-                $agent = trim((string) $this->col($row, 'RETENTION_AGENT', ''));
-                $key = strtolower((string) preg_replace('/\s+/', ' ', $agent));
-                if ($key !== '' && !isset($agentsByKey[$key])) {
-                    $agentsByKey[$key] = $agent;
-                }
-            }
-            if ($agentsByKey !== []) {
-                $cfg['agents'] = array_values($agentsByKey);
-                sort($cfg['agents'], SORT_STRING | SORT_FLAG_CASE);
-            }
-
-            // The roster decides the summary; the data-derived list above stays as the fallback for
-            // when the roster is empty or unreachable, so a broken mirror degrades to the previous
-            // behaviour rather than to an empty report.
-            $rosterAgents = CommissionRosterProvider::fromRoster($sql, 'retention', $source);
-            if ($rosterAgents === null) {
-                $this->warn(
-                    "[WARN] [$display] The retention roster in Azure (dbo.TblCommissionRoster) is empty "
-                    . 'or unreachable. Falling back to the CRM agent names — this run is NOT roster-driven.'
-                );
-                Log::warning("GenerateRetentionCommissionReport[$display]: retention roster unavailable.");
-            } else {
-                $this->info("[INFO] [$display] Roster agents: " . count($rosterAgents));
-            }
-
-            // ── STEP 6: fetch agent location/company from SQL Server.
-            // Roster members with no activity still need their company checked, so look up both sets.
-            $locationMap = $this->fetchLocationMap(
-                $sql,
-                $rosterAgents === null
-                    ? $cfg['agents']
-                    : array_values(array_unique(array_merge($cfg['agents'], $rosterAgents)))
-            );
+            $earners = RetentionAgentIdentity::canonicalizeNames(array_map(
+                fn (array $row): string => (string) $this->col($row, 'RETENTION_AGENT', ''), $rows
+            ));
+            $roster = app(CommissionRosterProvider::class)->read('retention', $source, $earners);
+            $rosterAgents = RetentionAgentIdentity::canonicalizeNames($roster['agents']);
+            // Include assigned employees with no activity and retain off-roster earnings for reconciliation.
+            $cfg['agents'] = RetentionAgentIdentity::canonicalizeNames(array_merge($rosterAgents, $earners));
+            $locationMap = $roster['employees'];
 
             // Payroll policy: a retained account is paid at the tier earned in
             // the month recorded in column D (RETENTION_DATE), even when payment
@@ -440,7 +413,7 @@ class GenerateRetentionCommissionReport extends Command
                 if ($this->option('no-email')) {
                     $this->info("[INFO] [$display] --no-email set; skipping email send.");
                 } else {
-                    $this->sendReport($files, $display, $unassigned, $rosterAgents === null);
+                    $this->sendReport($files, $display, $unassigned, false);
                 }
                 foreach ($files as $f) {
                     $this->cleanupGeneratedWorkbook($f);
@@ -1659,29 +1632,4 @@ class GenerateRetentionCommissionReport extends Command
         return $c;
     }
 
-    /**
-     * Fetch Location from TblEmployees keyed by UPPER(Employee_Name).
-     *
-     * @param  string[] $agents
-     * @return array<string,string>
-     */
-    private function fetchLocationMap(DBConnector $sql, array $agents): array
-    {
-        if (empty($agents)) {
-            return [];
-        }
-        $list = implode(',', array_map(fn ($a) => "'" . str_replace("'", "''", $a) . "'", $agents));
-        $res  = $sql->querySqlServer(
-            "SELECT Employee_Name, Location, Company FROM TblEmployees WHERE Employee_Name IN ($list)"
-        );
-        $map = [];
-        foreach ($res['data'] ?? [] as $row) {
-            $name = strtoupper((string) ($row['Employee_Name'] ?? $row['employee_name'] ?? ''));
-            $map[$name] = [
-                'location' => (string) ($row['Location'] ?? $row['location'] ?? ''),
-                'company' => (string) ($row['Company'] ?? $row['company'] ?? ''),
-            ];
-        }
-        return $map;
-    }
 }

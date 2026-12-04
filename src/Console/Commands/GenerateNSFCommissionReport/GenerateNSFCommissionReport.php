@@ -155,20 +155,6 @@ class GenerateNSFCommissionReport extends Command
             }
             unset($row);
 
-            // Agent list comes from the roster Rama manages in the Commission Review app.
-            // fromRoster() returns null when the roster is empty OR unreachable — the two are worth
-            // telling apart, because a broken roster must not be reported as "nobody is missing".
-            $rosterAgents = CommissionRosterProvider::fromRoster($sql, 'nsf', $source);
-            if ($rosterAgents === null) {
-                $this->warn(
-                    "[WARN] [$display] The NSF roster in Azure (dbo.TblCommissionRoster) is empty or "
-                    . 'unreachable. Falling back to the built-in agent list — this run is NOT roster-driven. '
-                    . 'Check that the Commission Review roster is mirroring to Azure.'
-                );
-                Log::warning("GenerateNSFCommissionReport[$display]: NSF roster unavailable; fell back to the built-in agent list.");
-            }
-            $agents = $rosterAgents ?? $cfg['agents'];
-
             // Commission is computed per agent from their row counts, so an agent who is not on the
             // roster has no amount until we compute one. Jacob, 2026-09-04: "If anyone shows on the
             // data sheet with commission, then they should be in the email alerting her that there
@@ -176,7 +162,9 @@ class GenerateNSFCommissionReport extends Command
             $dataAgents = array_values(array_unique(array_filter(
                 array_map(fn (array $r): string => trim((string) ($r['AGENT'] ?? '')), $dataRows)
             )));
-            $pricedRows = $this->buildCommissionRows($dataRows, array_values(array_unique(array_merge($agents, $dataAgents))), $sql);
+            $roster = app(CommissionRosterProvider::class)->read('nsf', $source, $dataAgents);
+            $agents = $roster['agents'];
+            $pricedRows = $this->buildCommissionRows($dataRows, array_merge($agents, $dataAgents), $roster['employees']);
 
             $rosterKeys = array_map(
                 fn ($n) => strtolower((string) preg_replace('/\s+/', ' ', trim((string) $n))),
@@ -199,7 +187,7 @@ class GenerateNSFCommissionReport extends Command
                     'commission',
                     'agent'
                 ),
-                $rosterAgents
+                $agents
             ); 
             if ($unassigned !== []) {
                 $this->warn(
@@ -216,7 +204,7 @@ class GenerateNSFCommissionReport extends Command
                     $pricedRows,
                     $unassigned,
                     $isOnRoster,
-                    $rosterAgents !== null,
+                    true,
                 )
                 : null;
 
@@ -267,7 +255,7 @@ class GenerateNSFCommissionReport extends Command
             if ($this->option('no-email')) {
                 $this->info("[INFO] [$display] --no-email set; skipping email send.");
             } else {
-                $this->sendReport($sql, $files, $display, $startDate, $endDate, $unassigned, $rosterAgents === null, $readiness);
+                $this->sendReport($sql, $files, $display, $startDate, $endDate, $unassigned, false, $readiness);
             }
 
             foreach ($files as $f) {
@@ -322,7 +310,7 @@ class GenerateNSFCommissionReport extends Command
      *   Rate        = tier lookup (or flat $4 for special agents)
      *   Commission  = Rate * Valid
      */
-    private function buildCommissionRows(array $dataRows, array $agents, DBConnector $sqlConn): array
+    private function buildCommissionRows(array $dataRows, array $agents, array $directory): array
     {
         $rateTable = [
             1 => [1 => 1.50, 2 => 1.75, 3 => 2.00],
@@ -341,7 +329,7 @@ class GenerateNSFCommissionReport extends Command
         }
         $agents = array_values($uniqueAgents);
 
-        // Pre-index rows by the same identity used by the roster and Azure.
+        // Pre-index rows by the same normalized name used by the roster.
         $byAgent = [];
         foreach ($dataRows as $row) {
             $agent = $nameKey((string) ($row['AGENT'] ?? ''));
@@ -349,23 +337,9 @@ class GenerateNSFCommissionReport extends Command
             $byAgent[$agent][] = $row;
         }
 
-        // Batch-fetch location from TblEmployees
         $locationMap = [];
-        if (!empty($agents)) {
-            $inList = implode(',', array_map(
-                fn ($a) => "'" . str_replace("'", "''", $a) . "'",
-                $agents
-            ));
-            $empRes = $sqlConn->querySqlServer(
-                "SELECT Employee_Name, Location, Company FROM TblEmployees WHERE Employee_Name IN ($inList)"
-            );
-            foreach ($empRes['data'] ?? [] as $emp) {
-                $name = (string) ($emp['Employee_Name'] ?? $emp['employee_name'] ?? '');
-                $locationMap[$nameKey($name)] = [
-                    'location' => (string) ($emp['Location'] ?? $emp['location'] ?? ''),
-                    'company'  => (string) ($emp['Company']  ?? $emp['company']  ?? ''),
-                ];
-            }
+        foreach ($directory as $name => $employee) {
+            $locationMap[$nameKey($name)] = $employee;
         }
 
         $rows = [];

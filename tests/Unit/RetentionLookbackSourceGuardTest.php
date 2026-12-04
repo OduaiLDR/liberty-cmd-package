@@ -60,9 +60,9 @@ class RetentionLookbackSourceGuardTest extends TestCase
         $rosterSource = file_get_contents(__DIR__ . '/../../src/Services/CommissionRosterProvider.php');
         $emailSource = file_get_contents(__DIR__ . '/../../src/Services/EmailSenderService.php');
 
-        $this->assertSame(3, substr_count($commandSource, '$sql->querySqlServer('));
-        $this->assertSame(3, preg_match_all('/\$sql->querySqlServer\(\s*"SELECT\b/u', $commandSource));
-        $this->assertStringContainsString("'SELECT Agent FROM dbo.'", $rosterSource);
+        $this->assertSame(2, substr_count($commandSource, '$sql->querySqlServer('));
+        $this->assertSame(2, preg_match_all('/\$sql->querySqlServer\(\s*"SELECT\b/u', $commandSource));
+        $this->assertStringContainsString('FROM cmd_review.payroll_review_rosters', $rosterSource);
 
         $sendHtmlStart = strpos($emailSource, 'public function sendMailHtml(');
         $sendHtmlEnd = strpos($emailSource, 'public function sendMailUsingTblReports(', $sendHtmlStart);

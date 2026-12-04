@@ -1,5 +1,20 @@
 # cmd-reports
 
+## Aurora payroll roster
+
+Regular Retention, Retention Lookback, NSF and live NSF team-leader calculations use
+the runner's AWS identity to read Aurora through the RDS Data API. Configure
+the cluster ARN, read-only database secret ARN, database name and region using
+the runner's `PAYROLL_ROSTER_AURORA_*` settings for both web and scheduled workers.
+The database user needs schema usage and SELECT on `cmd_review.employees` and
+`cmd_review.payroll_review_rosters`. The AWS identity needs ExecuteStatement on
+that cluster and access to that reader secret. Refresh Laravel's configuration
+cache and restart long-lived workers after updating their environment.
+
+Deploy the configured runner before retiring the application's old roster mirror.
+A failed roster read stops report generation. Existing captured reports retain
+the roster saved for their run.
+
 ## NSF Team Leader comparison
 
 The comparison command calculates the NSF Team Leader report from a trusted
