@@ -113,6 +113,10 @@ class ReportsServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__ . '/../config/sms-exports.php', 'sms-exports');
         $this->mergeConfigFrom(__DIR__ . '/../config/prospect-list-builder.php', 'prospect-list-builder');
+        if (config('cache.stores.'.\Cmd\Reports\Services\ProspectListRuns::STORE) === null) {
+            config(['cache.stores.'.\Cmd\Reports\Services\ProspectListRuns::STORE
+                => \Cmd\Reports\Services\ProspectListRuns::storeConfig((array) config('cache.stores.database', []))]);
+        }
         // Fail before routes, commands, or queue workers can touch any data if demo
         // simulation was accidentally enabled against a real connection.
         \Cmd\Reports\Services\SmsDemoGuard::enabled();

@@ -8,6 +8,7 @@ use Cmd\Reports\Repositories\ProspectListRepository;
 use Cmd\Reports\Services\ProspectCampaignCsv;
 use Cmd\Reports\Services\ProspectListCsvFiles;
 use Cmd\Reports\Services\ProspectListFields;
+use Cmd\Reports\Services\ProspectListReport;
 use Cmd\Reports\Services\ProspectListRuns;
 use Cmd\Reports\Services\SmsExportQueue;
 use Cmd\Reports\Services\TcpaLitigatorScrubber;
@@ -89,11 +90,11 @@ final class BuildProspectList implements ShouldQueue
         });
     }
 
-    /** @return array{count: int, file_count: int, rows_per_file: int|null, export_summary: array{fields: list<array{id: string, label: string, present: int}>, states: array<string, int>, invalid_mobile?: int, missing_mailer_id?: int, tcpa_scrub?: array{matched: int, invalid_phone: int}}} */
+    /** @return array{count: int, file_count: int, rows_per_file: int|null, export_summary: array{fields: list<array{id: string, label: string, present: int}>, states: array<string, int>, invalid_mobile?: int, no_mailer_id?: int, missing_mailer_id?: int, tcpa_scrub?: array{matched: int, invalid_phone: int, federal_dnc?: int, outside_area_codes?: int}, report: array<string, int|float|string|null>|null}} */
     private function export(ProspectListRepository $prospects, Carbon $asOf, bool $stamp, ?array $campaign): array
     {
         $columns = $this->columns ?? [];
-        $scrubber = ($this->requireTcpaScrub ?? false) || config('prospect-list-builder.tcpa_scrub.enabled')
+        $scrubber = ($this->requireTcpaScrub ?? false) || TcpaLitigatorScrubber::required()
             ? app(TcpaLitigatorScrubber::class)
             : null;
         $queryColumns = $campaign === null ? $columns : ProspectCampaignCsv::PROSPECT_COLUMNS;
@@ -104,6 +105,7 @@ final class BuildProspectList implements ShouldQueue
         $idStream = null;
         $count = 0;
         $invalidMobile = 0;
+        $noMailerId = 0;
         $definitions = ProspectListFields::columns();
         $headers = $campaign === null ? array_map(ProspectListFields::csvHeader(...), $columns) : $columns;
         $campaignIndex = array_search('campaign_id', $columns, true);
@@ -111,25 +113,52 @@ final class BuildProspectList implements ShouldQueue
         $files = new ProspectListCsvFiles(
             Storage::disk(config('prospect-list-builder.disk')), $this->key, $headers, $rowsPerFile,
             mailerId: $campaign['mailer_id'] ?? null, campaignColumnIndex: $campaignIndex === false ? null : $campaignIndex,
+            quoteAll: $campaign !== null,
         );
         $useExistingMailerIds = $campaign !== null && ! isset($campaign['mailer_id']);
         $present = array_fill_keys($columns, 0);
         $states = [];
         $stateIndex = array_search($campaign === null ? 'state' : 'state_code', $columns, true);
+        // Jobs already queued before this change have no requested size.
+        $target = $this->rowLimit ?? 10_000;
+        // Rows left out (no mailer ID, no US mobile, screening) are replaced by the next people, up to this many in all:
+        // every screened number costs a vendor credit, so a list where most rows drop cannot use up the credits.
+        $readCap = $target + max(2_000, intdiv($target, 2));
+        $maxScreened = $scrubber === null ? null : TcpaLitigatorScrubber::maxExportRows();
+        if ($maxScreened !== null) {
+            // The runner's limit on screened rows (vendor credits) holds for the replacements too.
+            $readCap = max($target, min($readCap, $maxScreened));
+        }
+        $offered = 0;
+        $history = $target <= ProspectListRepository::HISTORY_MAX_ROWS;
+        $report = new ProspectListReport($history ? $prospects->latestTuFileDate() : null, now('America/Los_Angeles')->toDateString());
         try {
             if ($stamp && ($idStream = tmpfile()) === false) {
                 throw new RuntimeException('Unable to track prospect list history.');
             }
-            // Jobs already queued before this change have no requested size.
-            $prospects->eachBatch($this->filters, $queryColumns, $asOf, $this->rowLimit ?? 10_000,
-                function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $prospects, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile): void {
-                    if ($scrubber !== null) {
-                        $scrubbed = $scrubber->filter($rows);
-                        $scrubSummary['matched'] += $scrubbed['matched'];
-                        $scrubSummary['invalid_phone'] += $scrubbed['invalid_phone'];
-                        $rows = $scrubbed['rows'];
+            $prospects->eachBatch($this->filters, $queryColumns, $asOf, $target,
+                function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $prospects, $readCap, $report, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId): int|false {
+                    if ($offered >= $readCap) {
+                        return false;
                     }
+                    $rows = $rows->take($readCap - $offered)->values();
+                    $offered += $rows->count();
                     $mailerIds = $useExistingMailerIds ? $prospects->existingMailerIds($rows->pluck('prospect_id')->all()) : [];
+                    if ($useExistingMailerIds) {
+                        // A campaign row needs the person's mailer ID (Monther, Dec 4, 2026: "all mailer ids"). A person without
+                        // one is left out before screening and the next person takes the place.
+                        $withId = $rows->filter(static fn (object $row): bool => trim((string) ($mailerIds[$row->prospect_id] ?? '')) !== '')->values();
+                        $noMailerId += $rows->count() - $withId->count();
+                        $rows = $withId;
+                    }
+                    if ($scrubber !== null && $rows->isNotEmpty()) {
+                        $scrubbed = $scrubber->filter($rows);
+                        $rows = $scrubbed['rows'];
+                        unset($scrubbed['rows']);
+                        foreach ($scrubbed as $reason => $dropped) {
+                            $scrubSummary[$reason] = ($scrubSummary[$reason] ?? 0) + $dropped;
+                        }
+                    }
                     $writtenIds = [];
                     foreach ($rows as $row) {
                         $cells = $campaign === null
@@ -139,6 +168,7 @@ final class BuildProspectList implements ShouldQueue
                             $invalidMobile++;
                             continue;
                         }
+                        $report->add($row->first_seen ?? null, $row->last_seen ?? null);
                         foreach ($columns as $index => $field) {
                             if (trim((string) $cells[$index]) !== '') {
                                 $present[$field]++;
@@ -155,14 +185,14 @@ final class BuildProspectList implements ShouldQueue
                         }
                         $files->write($cells, (int) $row->prospect_id);
                         $count++;
-                        if (is_resource($idStream)) {
-                            $writtenIds[] = $row->prospect_id;
-                        }
+                        $writtenIds[] = $row->prospect_id;
                     }
-                    if ($writtenIds !== []) {
+                    if ($writtenIds !== [] && is_resource($idStream)) {
                         $this->writeRow($idStream, $writtenIds);
                     }
-                });
+
+                    return count($writtenIds);
+                }, $history);
             $fileCount = $files->finish(allowEmpty: $scrubber === null && $campaign === null);
 
             if (is_resource($idStream) && $count > 0) {
@@ -198,9 +228,13 @@ final class BuildProspectList implements ShouldQueue
         if ($campaign !== null) {
             $summary['invalid_mobile'] = $invalidMobile;
         }
+        if ($useExistingMailerIds) {
+            $summary['no_mailer_id'] = $noMailerId;
+        }
         if (isset($present['external_system_id'])) {
             $summary['missing_mailer_id'] = $count - $present['external_system_id'];
         }
+        $summary['report'] = $history ? $report->summary($summary['tcpa_scrub'] ?? null) : null;
 
         Log::info('Prospect list exported.', [
             'id' => $this->id, 'tenant' => $this->tenant, 'actor' => $this->actor, 'export_key' => $this->key,
@@ -208,6 +242,9 @@ final class BuildProspectList implements ShouldQueue
             'columns' => $columns, 'row_limit' => $this->rowLimit ?? null, 'count' => $count,
             'tcpa_scrub' => $summary['tcpa_scrub'] ?? null,
             'invalid_mobile' => $summary['invalid_mobile'] ?? null,
+            'no_mailer_id' => $summary['no_mailer_id'] ?? null,
+            'rows_offered' => $offered,
+            'report' => $summary['report'],
             'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile,
         ]);
 

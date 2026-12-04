@@ -12,6 +12,7 @@ use Cmd\Reports\Services\ProspectCampaignCsv;
 use Cmd\Reports\Services\ProspectExportInspector;
 use Cmd\Reports\Services\ProspectListFields;
 use Cmd\Reports\Services\ProspectListRuns;
+use Cmd\Reports\Services\TcpaLitigatorScrubber;
 use Generator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -186,7 +187,7 @@ final class ProspectListController
                     $columns,
                     $asOfDate,
                     $rowLimit,
-                    $columns !== null && (bool) config('prospect-list-builder.tcpa_scrub.enabled'),
+                    $columns !== null && TcpaLitigatorScrubber::required(),
                     $rowsPerFile,
                 );
             } catch (Throwable $error) {

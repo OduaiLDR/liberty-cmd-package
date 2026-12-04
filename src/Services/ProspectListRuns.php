@@ -11,9 +11,27 @@ final class ProspectListRuns
 {
     public const RETENTION_SECONDS = 86_400;
 
+    public const STORE = 'prospect-lists';
+
+    /**
+     * Counts, exports and their locks live in their own tables: a deploy clears the app's default cache
+     * (`optimize:clear`), and a run kept there would vanish while its job is still working.
+     */
     public static function store(): Repository
     {
-        return Cache::store('database');
+        return Cache::store(config('prospect-list-builder.run_store') ?: self::STORE);
+    }
+
+    /** @param array<string, mixed> $defaultDatabaseStore the app's own `database` cache store settings */
+    public static function storeConfig(array $defaultDatabaseStore): array
+    {
+        return [
+            'driver' => 'database',
+            'connection' => $defaultDatabaseStore['connection'] ?? null,
+            'table' => 'prospect_list_runs',
+            'lock_connection' => $defaultDatabaseStore['lock_connection'] ?? null,
+            'lock_table' => 'prospect_list_run_locks',
+        ];
     }
 
     public static function key(string $tenant, string $actor, string $id): string

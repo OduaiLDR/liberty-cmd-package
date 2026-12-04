@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Cmd\Reports\Repositories;
 
 use Cmd\Reports\Services\ProspectListFields;
+use Cmd\Reports\Services\SmsReceivedDates;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Carbon;
@@ -16,34 +17,222 @@ class ProspectListRepository extends SqlSrvRepository
 {
     private const EXPORT_BATCH_SIZE = 2000;
 
+    /** The TU history (first and last TU file) is looked up for exports up to this size: about 2.5 ms a person. */
+    public const HISTORY_MAX_ROWS = 200_000;
+
+    /** How many people of the newest TU file are checked for net new before the rest of the list is used. */
+    private const NET_NEW_WINDOW_MAX_ROWS = 300_000;
+
+    /** A TU file can be imported a few days after its own date, so its people are looked for from a few days earlier. */
+    private const NET_NEW_WINDOW_DAYS = 3;
+
+    /**
+     * Same match as the debt lookup (SmsCurrentDebtSql): TU rows at the person's address and zip (TU rows from before
+     * Nov 3, 2026 keep a 4-digit zip when it starts with 0) whose first and last names fit the person's name.
+     */
+    private const TU_HISTORY_SQL = <<<'SQL'
+SELECT x.PK AS prospect_id, s.first_seen, s.last_seen
+FROM (SELECT DISTINCT TRY_CAST(j.[value] AS int) AS PK FROM OPENJSON(CAST(? AS nvarchar(max))) AS j) AS ids
+JOIN dbo.TblProspects AS x ON x.PK = ids.PK
+CROSS APPLY (SELECT CASE WHEN LEN(x.Zip) >= 5 THEN LEFT(x.Zip, 5) END AS Zip5) AS c
+CROSS APPLY (
+    SELECT MIN(u.Creation_Date) AS first_seen, MAX(u.Creation_Date) AS last_seen
+    FROM (VALUES (c.Zip5), (CASE WHEN LEFT(c.Zip5, 1) = '0' THEN SUBSTRING(c.Zip5, 2, 4) END)) AS z (Zip)
+    JOIN dbo.TblTUData AS u WITH (FORCESEEK(IX_TblTUData_SMS_Identity(ncoaAddr_addrLine1Txt, SMS_Zip5)))
+      ON u.ncoaAddr_addrLine1Txt = x.Address AND u.SMS_Zip5 = z.Zip
+    WHERE z.Zip IS NOT NULL AND x.Address <> ''
+      AND u.ncoaAddr_frstNme <> '' AND u.ncoaAddr_lastNme <> ''
+      AND LEFT(x.Client, LEN(u.ncoaAddr_frstNme) + 1) = u.ncoaAddr_frstNme + ' '
+      AND RIGHT(x.Client, LEN(u.ncoaAddr_lastNme) + 1) = ' ' + u.ncoaAddr_lastNme
+) AS s
+WHERE s.first_seen IS NOT NULL
+SQL;
+
+    /** @var array<string, string|null> drop name (compared like SQL Server does) => latest send date (Y-m-d) */
+    private array $dropSendDates = [];
+
+    /** @var array{0: string|null}|null */
+    private ?array $latestTuFile = null;
+
     public function count(array $filters, Carbon $asOf): int
     {
         return $this->withQueryTimeout(240, fn (): int => $this->filtered($filters, $asOf)->count());
     }
 
-    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume): void
+    /**
+     * Hands the export rows to $consume in order, never more than are still needed. $consume returns how many rows
+     * it kept (the ones it left out are replaced by the next people), null when it kept them all, or false to stop.
+     *
+     * With $history every row carries first_seen and last_seen (its first and last TU file, Y-m-d or null), and the
+     * people first seen in the newest TU file come first (Sam, Dec 4, 2026: "it needs to always prioritize net news
+     * ... This is not a filter this is in the hard code"). Newest mailed pulls keep their own mail-date order.
+     */
+    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false): void
     {
-        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume): void {
+        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history): void {
             if (! empty($filters['fresh_mailed'])) {
-                $this->eachFreshBatch($filters, $columns, $asOf, $rowLimit, $consume);
+                $this->eachFreshBatch($filters, $columns, $asOf, $rowLimit,
+                    $history ? fn (Collection $rows): mixed => $consume($this->withTuHistory($rows)) : $consume);
 
                 return;
             }
 
+            $remaining = $rowLimit;
+            $prepare = $history ? $this->withTuHistory(...) : null;
+            $offered = [];
+            $latest = $history ? $this->latestTuFileDate() : null;
+            if ($latest !== null) {
+                $window = $this->exportQuery($filters, $columns, $asOf)
+                    ->where('p.Creation_Date', '>=', Carbon::parse($latest)->subDays(self::NET_NEW_WINDOW_DAYS)->toDateString());
+                $lastRow = null;
+                for ($read = 0; $remaining > 0 && $read < self::NET_NEW_WINDOW_MAX_ROWS;) {
+                    $page = $this->orderRecordPage(clone $window, ['recent_first' => true], self::EXPORT_BATCH_SIZE, $lastRow);
+                    $rows = $this->withTuHistory($this->readExportPage($page, $filters, $columns));
+                    if ($rows->isEmpty()) {
+                        break;
+                    }
+                    $read += $rows->count();
+                    $lastRow = $rows->last();
+                    $netNew = $rows->filter(static fn (object $row): bool => $row->first_seen !== null && $row->first_seen >= $latest)->values();
+                    foreach ($netNew as $row) {
+                        $offered[$row->prospect_id] = true;
+                    }
+                    if ($netNew->isNotEmpty() && ! $this->offer($netNew, $remaining, $consume)) {
+                        return;
+                    }
+                    if ($rows->count() < self::EXPORT_BATCH_SIZE) {
+                        break;
+                    }
+                }
+            }
+
             $query = $this->exportQuery($filters, $columns, $asOf);
             $lastRow = null;
-            while ($rowLimit > 0) {
-                $pageSize = min(self::EXPORT_BATCH_SIZE, $rowLimit);
+            while ($remaining > 0) {
+                // Net new people already handed over are skipped, so read whole pages past them.
+                $pageSize = $offered === [] ? min(self::EXPORT_BATCH_SIZE, $remaining) : self::EXPORT_BATCH_SIZE;
                 $page = $this->orderRecordPage(clone $query, $filters, $pageSize, $lastRow);
                 $rows = $this->readExportPage($page, $filters, $columns);
-                if ($rows->isEmpty() || $consume($rows) === false || $rows->count() < $pageSize) {
+                if ($rows->isEmpty()) {
                     return;
                 }
-
                 $lastRow = $rows->last();
-                $rowLimit -= $rows->count();
+                $rest = $offered === [] ? $rows : $rows->reject(static fn (object $row): bool => isset($offered[$row->prospect_id]))->values();
+                if (($rest->isNotEmpty() && ! $this->offer($rest, $remaining, $consume, $prepare)) || $rows->count() < $pageSize) {
+                    return;
+                }
             }
         });
+    }
+
+    /**
+     * @param (callable(Collection): Collection)|null $prepare runs on each part just before it is handed over
+     * @return bool whether more rows are wanted
+     */
+    private function offer(Collection $rows, int &$remaining, callable $consume, ?callable $prepare = null): bool
+    {
+        $rows = $rows->values();
+        for ($offset = 0; $offset < $rows->count() && $remaining > 0;) {
+            $part = $rows->slice($offset, $remaining)->values();
+            $offset += $part->count();
+            $kept = $consume($prepare === null ? $part : $prepare($part));
+            if ($kept === false) {
+                return false;
+            }
+            $remaining -= is_int($kept) ? $kept : $part->count();
+        }
+
+        return $remaining > 0;
+    }
+
+    /** The date of the newest TU file (Y-m-d): the newest Creation_Date among the last TU rows written. */
+    public function latestTuFileDate(): ?string
+    {
+        if ($this->latestTuFile === null) {
+            $dates = $this->table('TblTUData')->orderByDesc('PK')->limit(1000)->pluck('Creation_Date')
+                ->map(SmsReceivedDates::text(...))->filter();
+            $this->latestTuFile = [$dates->max()];
+        }
+
+        return $this->latestTuFile[0];
+    }
+
+    /** Sets first_seen and last_seen (Y-m-d, or null without a TU row) on each row. */
+    private function withTuHistory(Collection $rows): Collection
+    {
+        // SQL Server returns the IDs as text. (Not map(intval(...)): map passes the key, which intval takes as the base.)
+        $history = $this->tuHistory($rows->pluck('prospect_id')->map(static fn (mixed $id): int => (int) $id)->all());
+        foreach ($rows as $row) {
+            [$row->first_seen, $row->last_seen] = $history[(int) $row->prospect_id] ?? [null, null];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * The first and last TU file each person was in (Y-m-d). People without a TU row are left out.
+     *
+     * @param list<int> $prospectIds
+     * @return array<int, array{0: string, 1: string}>
+     */
+    public function tuHistory(array $prospectIds): array
+    {
+        if ($prospectIds === []) {
+            return [];
+        }
+        $database = $this->connection();
+        $rows = $database->getDriverName() === 'sqlsrv'
+            ? $database->select(self::TU_HISTORY_SQL, [json_encode(array_values(array_unique($prospectIds)), JSON_THROW_ON_ERROR)])
+            : $this->matchTuHistory($prospectIds);
+        $history = [];
+        foreach ($rows as $row) {
+            $first = SmsReceivedDates::text($row->first_seen);
+            $last = SmsReceivedDates::text($row->last_seen);
+            if ($first !== null && $last !== null) {
+                $history[(int) $row->prospect_id] = [$first, $last];
+            }
+        }
+
+        return $history;
+    }
+
+    /** TU_HISTORY_SQL's match for databases other than SQL Server (the tests' SQLite). */
+    private function matchTuHistory(array $prospectIds): array
+    {
+        $people = $this->table('TblProspects')->whereIntegerInRaw('PK', $prospectIds)->get(['PK', 'Client', 'Address', 'Zip']);
+        $addresses = $people->pluck('Address')->filter(static fn (mixed $address): bool => trim((string) $address) !== '')
+            ->map(static fn (mixed $address): string => strtoupper((string) $address))->unique()->values()->all();
+        // SQL Server compares text without case; so does this.
+        $tuRows = $addresses === [] ? new Collection() : $this->table('TblTUData')
+            ->whereIn($this->connection()->raw('UPPER(ncoaAddr_addrLine1Txt)'), $addresses)
+            ->get(['ncoaAddr_addrLine1Txt as address', 'SMS_Zip5 as zip', 'ncoaAddr_frstNme as first_name', 'ncoaAddr_lastNme as last_name', 'Creation_Date as created']);
+        $byAddress = $tuRows->groupBy(static fn (object $row): string => strtoupper((string) $row->address));
+        $matches = [];
+        foreach ($people as $person) {
+            $zip = (string) $person->Zip;
+            if (strlen($zip) < 5 || trim((string) $person->Address) === '') {
+                continue;
+            }
+            $zips = [substr($zip, 0, 5)];
+            if ($zip[0] === '0') {
+                $zips[] = substr($zip, 1, 4);
+            }
+            $client = strtoupper((string) $person->Client);
+            $dates = [];
+            foreach ($byAddress->get(strtoupper((string) $person->Address), []) as $row) {
+                $first = strtoupper((string) $row->first_name);
+                $last = strtoupper((string) $row->last_name);
+                if ($first !== '' && $last !== '' && in_array((string) $row->zip, $zips, true)
+                    && str_starts_with($client, $first.' ') && str_ends_with($client, ' '.$last)) {
+                    $dates[] = (string) $row->created;
+                }
+            }
+            if ($dates !== []) {
+                $matches[] = (object) ['prospect_id' => $person->PK, 'first_seen' => min($dates), 'last_seen' => max($dates)];
+            }
+        }
+
+        return $matches;
     }
 
     public function preview(array $filters, array $columns, Carbon $asOf, int $rowLimit): Collection
@@ -183,10 +372,8 @@ class ProspectListRepository extends SqlSrvRepository
             return $linked;
         }
 
-        $externalId = 'TRIM(m.External_ID)';
-        // IDs with different casing can identify separate leads at the recipient.
-        $distinctId = $this->connection()->getDriverName() === 'sqlsrv' ? "CONVERT(varbinary(8000), $externalId)" : $externalId;
-        $matched = $this->table('TblProspects', 'p')
+        // A person mailed more than once has one ID per mailing; the ID of the most recent mailing that went out is used.
+        $mailings = $this->table('TblProspects', 'p')
             ->join('TblMailers as m', static function (JoinClause $join): void {
                 $join->on('m.Client', '=', 'p.Client')->on('m.Address', '=', 'p.Address')
                     ->whereRaw('m.SMS_Zip5 = SUBSTRING(p.Zip, 1, 5)');
@@ -195,13 +382,62 @@ class ProspectListRepository extends SqlSrvRepository
             ->where('p.Client', '<>', '')
             ->where('p.Address', '<>', '')
             ->where('p.Zip', 'like', '_____%')
-            ->whereRaw("NULLIF($externalId, '') IS NOT NULL")
-            ->selectRaw("p.PK, MIN($externalId) AS external_id")
-            ->groupBy('p.PK')
-            ->havingRaw("COUNT(DISTINCT $distinctId) = 1")
-            ->pluck('external_id', 'PK')->all();
+            ->whereRaw("NULLIF(TRIM(m.External_ID), '') IS NOT NULL")
+            ->get(['p.PK as prospect_id', 'm.PK as mailer_pk', 'm.External_ID as external_id', 'm.Drop_Name as drop_name']);
+
+        $sendDates = $this->dropSendDates($mailings->pluck('drop_name')->all());
+        $today = now('America/Los_Angeles')->toDateString();
+        $matched = [];
+        $bestRank = [];
+        foreach ($mailings as $mailing) {
+            $sendDate = $sendDates[self::dropKey($mailing->drop_name)] ?? null;
+            // Sent mailings first (newest first), then mailings without a date, then ones still to be sent.
+            $rank = [$sendDate === null ? 1 : ($sendDate > $today ? 2 : 0), $sendDate ?? '', (int) $mailing->mailer_pk];
+            $prospectId = (int) $mailing->prospect_id;
+            $current = $bestRank[$prospectId] ?? null;
+            if ($current === null || $rank[0] < $current[0]
+                || ($rank[0] === $current[0] && ($rank[1] > $current[1] || ($rank[1] === $current[1] && $rank[2] > $current[2])))) {
+                $bestRank[$prospectId] = $rank;
+                $matched[$prospectId] = trim((string) $mailing->external_id);
+            }
+        }
 
         return $linked + $matched;
+    }
+
+    /**
+     * @param list<mixed> $dropNames
+     * @return array<string, string|null>
+     */
+    private function dropSendDates(array $dropNames): array
+    {
+        $missing = [];
+        foreach ($dropNames as $dropName) {
+            $key = self::dropKey($dropName);
+            if ($key !== '' && ! array_key_exists($key, $this->dropSendDates)) {
+                $missing[$key] = trim((string) $dropName);
+                $this->dropSendDates[$key] = null;
+            }
+        }
+        foreach (array_chunk(array_values($missing), 500) as $chunk) {
+            $rows = $this->table('TblMarketing')->whereIn('Drop_Name', $chunk)
+                ->groupBy('Drop_Name')->selectRaw('Drop_Name, MAX(Send_Date) AS Send_Date')->get();
+            foreach ($rows as $row) {
+                $sendDate = $row->Send_Date === null ? null : substr((string) $row->Send_Date, 0, 10);
+                if ($sendDate === null || preg_match('/\A\d{4}-\d{2}-\d{2}\z/', $sendDate) !== 1) {
+                    continue;
+                }
+                $key = self::dropKey($row->Drop_Name);
+                $this->dropSendDates[$key] = max($this->dropSendDates[$key] ?? '', $sendDate);
+            }
+        }
+
+        return $this->dropSendDates;
+    }
+
+    private static function dropKey(mixed $dropName): string
+    {
+        return strtolower(rtrim((string) $dropName));
     }
 
     private function exportQuery(array $filters, array $columns, Carbon $asOf, bool $matchMail = true): Builder

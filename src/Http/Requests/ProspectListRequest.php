@@ -6,11 +6,21 @@ namespace Cmd\Reports\Http\Requests;
 
 use Cmd\Reports\Services\ProspectCampaignCsv;
 use Cmd\Reports\Services\ProspectListFields;
+use Cmd\Reports\Services\TcpaLitigatorScrubber;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
 final class ProspectListRequest extends FormRequest
 {
+    public function messages(): array
+    {
+        $maxScreenedRows = TcpaLitigatorScrubber::maxExportRows();
+
+        return $maxScreenedRows === null ? [] : [
+            'row_limit.max' => 'A screened export can include up to '.number_format($maxScreenedRows).' rows. Enter a smaller row count.',
+        ];
+    }
+
     public function rules(): array
     {
         $columnDefinitions = ProspectListFields::columns();
@@ -102,6 +112,10 @@ final class ProspectListRequest extends FormRequest
             }
             $rules['count_id'] = ['required', 'uuid', 'different:id'];
             $rules['row_limit'] = ['required', 'integer', 'min:1'];
+            $maxScreenedRows = TcpaLitigatorScrubber::maxExportRows();
+            if ($maxScreenedRows !== null) {
+                $rules['row_limit'][] = 'max:'.$maxScreenedRows;
+            }
             $rules['rows_per_file'] = ['sometimes', 'nullable', 'integer', 'min:1', 'lte:row_limit'];
             $rules['columns'][0] = 'required_without:campaign';
             $rules['columns'][] = 'prohibits:campaign';
