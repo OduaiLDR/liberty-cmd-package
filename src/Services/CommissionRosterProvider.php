@@ -16,17 +16,7 @@ class CommissionRosterProvider
         if (!in_array($reportType, ['retention', 'nsf'], true) || !in_array($source, ['ldr', 'plaw'], true)) {
             throw new InvalidArgumentException('Invalid payroll roster scope.');
         }
-        $cluster = config('commission-roster.cluster_arn');
-        $secret = config('commission-roster.secret_arn');
-        $database = config('commission-roster.database');
-        if (!$cluster || !$secret || !$database) {
-            throw new RuntimeException('The Aurora payroll roster connection is not configured.');
-        }
-        $client = $this->client ?? new RDSDataServiceClient(['version' => 'latest', 'region' => config('commission-roster.region')]);
-        $response = $client->executeStatement([
-            'resourceArn' => $cluster, 'secretArn' => $secret, 'database' => $database,
-            'formatRecordsAs' => 'JSON',
-            'sql' => <<<'SQL'
+        $rows = $this->query(<<<'SQL'
                 WITH assignments AS (
                     SELECT legacy_employee_pk FROM cmd_review.payroll_review_rosters
                     WHERE active AND report_kind = :kind AND source IN (:company, 'both')
@@ -38,14 +28,63 @@ class CommissionRosterProvider
                     (SELECT lower(btrim(value)) FROM jsonb_array_elements_text(CAST(:earners AS jsonb)))
                 )
                 ORDER BY e.employee_name, e.legacy_employee_pk
-                SQL,
-            'parameters' => [
-                ['name' => 'kind', 'value' => ['stringValue' => $reportType]],
-                ['name' => 'company', 'value' => ['stringValue' => $source]],
-                ['name' => 'earners', 'value' => ['stringValue' => json_encode(array_values(array_unique($earners)), JSON_THROW_ON_ERROR)]],
-            ],
+            SQL, [
+            ['name' => 'kind', 'value' => ['stringValue' => $reportType]],
+            ['name' => 'company', 'value' => ['stringValue' => $source]],
+            ['name' => 'earners', 'value' => ['stringValue' => json_encode(array_values(array_unique($earners)), JSON_THROW_ON_ERROR)]],
         ]);
-        return self::fromRows(json_decode($response['formattedRecords'], true, flags: JSON_THROW_ON_ERROR));
+        return self::fromRows($rows);
+    }
+
+    /** Employee office metadata for activity reports; an ambiguous current name cannot select an office. */
+    public function directory(array $names = [], array $locations = []): array
+    {
+        if ($names === [] && $locations === []) {
+            return [];
+        }
+        $rows = $this->query(<<<'SQL'
+            WITH ranked AS (
+                SELECT btrim(employee_name) AS employee_name, location, company,
+                    dense_rank() OVER (PARTITION BY lower(btrim(employee_name))
+                        ORDER BY (term_date IS NULL) DESC, term_date DESC) AS priority
+                FROM cmd_review.employees
+                WHERE btrim(employee_name) <> '' AND (
+                    CAST(:names AS jsonb) = '[]'::jsonb OR lower(btrim(employee_name)) IN
+                    (SELECT lower(btrim(value)) FROM jsonb_array_elements_text(CAST(:names AS jsonb)))
+                )
+            )
+            SELECT min(employee_name) AS employee_name, min(location) AS location, min(company) AS company
+            FROM ranked WHERE priority = 1
+            GROUP BY lower(employee_name) HAVING count(*) = 1 AND (
+                CAST(:locations AS jsonb) = '[]'::jsonb OR lower(min(location)) IN
+                (SELECT lower(value) FROM jsonb_array_elements_text(CAST(:locations AS jsonb)))
+            )
+            SQL, [
+                ['name' => 'names', 'value' => ['stringValue' => json_encode(array_values(array_unique($names)), JSON_THROW_ON_ERROR)]],
+                ['name' => 'locations', 'value' => ['stringValue' => json_encode(array_values(array_unique($locations)), JSON_THROW_ON_ERROR)]],
+            ]);
+        $directory = [];
+        foreach ($rows as $row) {
+            $directory[strtoupper(trim($row['employee_name']))] = $row;
+        }
+        return $directory;
+    }
+
+    private function query(string $sql, array $parameters): array
+    {
+        $cluster = config('commission-roster.cluster_arn');
+        $secret = config('commission-roster.secret_arn');
+        $database = config('commission-roster.database');
+        if (!$cluster || !$secret || !$database) {
+            throw new RuntimeException('The Aurora payroll roster connection is not configured.');
+        }
+        $client = $this->client ?? new RDSDataServiceClient(['version' => 'latest', 'region' => config('commission-roster.region')]);
+        $response = $client->executeStatement([
+            'resourceArn' => $cluster, 'secretArn' => $secret, 'database' => $database,
+            'formatRecordsAs' => 'JSON',
+            'sql' => $sql, 'parameters' => $parameters,
+        ]);
+        return json_decode($response['formattedRecords'], true, flags: JSON_THROW_ON_ERROR);
     }
 
     public static function fromRows(array $rows): array

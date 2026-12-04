@@ -59,6 +59,11 @@ final class AuroraCommissionRosterTest extends TestCase
         ]));
     }
 
+    public function test_an_empty_activity_report_needs_no_directory_request(): void
+    {
+        self::assertSame([], (new CommissionRosterProvider)->directory());
+    }
+
     public function test_ambiguous_assigned_names_stop_the_report(): void
     {
         $this->expectException(RuntimeException::class);
