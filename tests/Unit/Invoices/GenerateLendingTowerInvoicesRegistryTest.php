@@ -34,7 +34,9 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
     public function test_reissue_keeps_legacy_receipt_and_delivers_one_combined_invoice(): void
     {
         $legacy = 'cmd/lending-tower-invoices/2026-09/LT-LDR-2026-09.sent.json';
+        $priorPolicy = 'cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json';
         $this->disk()->put($legacy, '{"number":"OLD"}');
+        $this->disk()->put($priorPolicy, '{"number":"PREVIOUS","status":"sent"}');
         $cmd = $this->command();
 
         try {
@@ -52,10 +54,27 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         self::assertStringNotContainsStringIgnoringCase('reissued', $cmd->mail->sent[0][4]);
         self::assertStringContainsString('attached spreadsheet', $cmd->mail->sent[0][4]);
         self::assertSame(['LT-LDR-2026-09-R1.pdf', 'LT-LDR-2026-09-R1 backup.xlsx'], array_column($cmd->mail->sent[0][5], 'name'));
-        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09-R1 backup.xlsx'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09-R1 backup.xlsx'));
         self::assertSame('{"number":"OLD"}', $this->disk()->get($legacy));
+        self::assertSame('{"number":"PREVIOUS","status":"sent"}', $this->disk()->get($priorPolicy));
         self::assertTrue($this->deliverLive($cmd, reissue: true));
         self::assertCount(1, $cmd->mail->sent);
+    }
+
+    public function test_reissue_stops_when_the_prior_policy_delivery_is_unconfirmed(): void
+    {
+        $priorPolicy = 'cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json';
+        $this->disk()->put($priorPolicy, '{"number":"PREVIOUS","status":"attempting"}');
+        $cmd = $this->command();
+
+        try {
+            $this->deliverLive($cmd, reissue: true);
+            self::fail('An unconfirmed prior delivery must stop a reissue.');
+        } catch (RuntimeException $exception) {
+            self::assertStringContainsString('Verify delivery before retrying', $exception->getMessage());
+        }
+        self::assertSame([], $cmd->mail->sent);
+        self::assertSame([$priorPolicy], $this->disk()->allFiles());
     }
 
     public function test_switch_off_archives_without_reserving_a_number(): void
@@ -68,12 +87,12 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         $files = $this->disk()->allFiles();
         sort($files);
         self::assertSame([
-            'cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09 backup.xlsx',
-            'cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.pdf',
-            'cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json',
+            'cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09 backup.xlsx',
+            'cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.pdf',
+            'cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json',
         ], $files);
         self::assertStringContainsString('Invoice LT-LDR-2026-09 - September 2026', $cmd->mail->sent[0]['subject'] ?? $cmd->mail->sent[0][3]);
-        self::assertArrayNotHasKey('invoice_number', json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json'), true));
+        self::assertArrayNotHasKey('invoice_number', json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json'), true));
     }
 
     public function test_switch_on_reserves_a_pacific_dated_number_and_records_the_invoice(): void
@@ -93,9 +112,9 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         $args = $cmd->mail->sent[0];
         self::assertStringContainsString('LT-LDR-20261001-01', $args['subject'] ?? $args[3]);
         // The marker is keyed by billing period and retains the registered number.
-        $marker = json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json'), true);
+        $marker = json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json'), true);
         self::assertSame('LT-LDR-20261001-01', $marker['invoice_number']);
-        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-20261001-01.pdf'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-20261001-01.pdf'));
     }
 
     public function test_rerun_after_a_send_reserves_nothing_and_skips(): void
@@ -119,7 +138,7 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         self::assertTrue($this->deliverLive($cmd));
         self::assertNotEmpty($this->alerts);
         self::assertStringContainsString('using the OLD number', $this->alerts[0]);
-        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json'));
         self::assertCount(1, $cmd->mail->sent);
     }
 
@@ -132,7 +151,7 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         $this->store->objects['lending-tower/ldr/2026/10/LT-LDR-20261001-01/record.json'] = '{}';
         self::assertTrue($this->deliverLive($cmd));
         self::assertStringContainsString('NOT recorded', implode(' ', $this->alerts));
-        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json'));
     }
 
     public function test_failed_email_is_recorded_as_issued_and_its_attempt_is_retained(): void
@@ -143,7 +162,7 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         self::assertFalse($this->deliverLive($cmd));
         $record = json_decode($this->store->objects['lending-tower/ldr/2026/10/LT-LDR-20261001-01/record.json'], true);
         self::assertSame('issued', $record['status']);
-        $attempt = json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.sent.json'), true);
+        $attempt = json_decode($this->disk()->get('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.sent.json'), true);
         self::assertSame('attempting', $attempt['status']);
     }
 
@@ -225,7 +244,7 @@ final class GenerateLendingTowerInvoicesRegistryTest extends TestCase
         $cmd = $this->command();
         $cmd->useInvoiceGate('LDR', $this->gate());
         self::assertTrue($this->deliverLive($cmd));
-        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/cleared-month/LT-LDR-2026-09.pdf'));
+        self::assertTrue($this->disk()->exists('cmd/lending-tower-invoices/2026-09/process-month/LT-LDR-2026-09.pdf'));
         self::assertNotEmpty($this->alerts);
     }
 }

@@ -15,19 +15,19 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
 
-/** Bills LDR for both programs at 7% using the first-payment clearing month. */
+/** Bills LDR for both programs at 7% using the first-payment process month once a payment has cleared. */
 class GenerateLendingTowerInvoices extends Command
 {
     protected $signature = 'reports:generate-lending-tower-invoices
-                            {--month= : First-payment clearing month, YYYY-MM (defaults to previous month)}
+                            {--month= : First-payment process month, YYYY-MM (defaults to previous month)}
                             {--company=all : Generate the combined LDR invoice; accepts all or LDR}
                             {--dry-run : Calculate without saving files or sending live. Add --send-to-me for a private email preview}
                             {--save= : Write the PDFs and backup workbooks instead of emailing}
                             {--send-to-me : Send only to oduai@libertydebtrelief.com}
                             {--review-terms : Use company-to-company numbers for private or saved previews}
                             {--test-to= : Email only to this address, marked TEST}
-                            {--reissue : Replace earlier invoices for the month under the cleared-month policy}
-                            {--force : Resend a completed cleared-month invoice}';
+                            {--reissue : Replace an invoice sent under an earlier billing policy}
+                            {--force : Resend a completed process-month invoice}';
 
     protected $description = 'Generate the Lending Tower invoice to LDR with LDR and Progress Law lines at 7%.';
 
@@ -82,21 +82,23 @@ class GenerateLendingTowerInvoices extends Command
     /** Where live sends are archived on the local disk (storage/app/private), next to the expense invoices. */
     private const ARCHIVE_PREFIX = 'cmd/lending-tower-invoices';
 
-    private const CLEARED_ENROLLMENTS_SQL = <<<'SQL'
+    private const BILLABLE_ENROLLMENTS_SQL = <<<'SQL'
         SELECT e.LLG_ID, e.Client,
                CASE WHEN UPPER(COALESCE(e.Enrollment_Plan, '')) LIKE '%PROGRESS%'
                           OR UPPER(COALESCE(e.Enrollment_Plan, '')) LIKE 'PLAW%'
                           OR (EXISTS (SELECT 1 FROM TblContactsPLAW p WHERE p.LLG_ID = e.LLG_ID)
                               AND NOT EXISTS (SELECT 1 FROM TblContactsLDR l WHERE l.LLG_ID = e.LLG_ID))
                      THEN 'Progress Law' ELSE 'LDR' END AS Program,
+               CONVERT(char(10), e.First_Payment_Date, 23) AS First_Payment_Date,
                CONVERT(char(10), e.First_Payment_Cleared_Date, 23) AS First_Payment_Cleared_Date,
                CAST(e.Debt_Amount AS DECIMAL(18,2)) AS Debt_Basis
         FROM TblEnrollment e
-        WHERE e.First_Payment_Cleared_Date >= ?
-          AND e.First_Payment_Cleared_Date < ?
+        WHERE e.First_Payment_Date >= ?
+          AND e.First_Payment_Date < ?
+          AND e.First_Payment_Cleared_Date IS NOT NULL
           AND (EXISTS (SELECT 1 FROM TblContactsLDR l WHERE l.LLG_ID = e.LLG_ID)
                OR EXISTS (SELECT 1 FROM TblContactsPLAW p WHERE p.LLG_ID = e.LLG_ID))
-        ORDER BY e.First_Payment_Cleared_Date, e.LLG_ID
+        ORDER BY e.First_Payment_Date, e.LLG_ID
         SQL;
 
     /** Inject a registry gate (tests); null forces the old behaviour for that company. */
@@ -122,7 +124,7 @@ class GenerateLendingTowerInvoices extends Command
 
     private function archiveFolder(array $period): string
     {
-        return self::ARCHIVE_PREFIX . '/' . $period['suffix'] . '/cleared-month';
+        return self::ARCHIVE_PREFIX . '/' . $period['suffix'] . '/process-month';
     }
 
     private function sentMarker(string $company, array $period): string
@@ -134,6 +136,14 @@ class GenerateLendingTowerInvoices extends Command
     {
         $disk = Storage::disk('local');
         $folder = self::ARCHIVE_PREFIX . '/' . $period['suffix'];
+        $clearedMonthMarker = "{$folder}/cleared-month/LT-LDR-{$period['suffix']}.sent.json";
+        if ($disk->exists($clearedMonthMarker)) {
+            $receipt = json_decode($disk->get($clearedMonthMarker), true, 512, JSON_THROW_ON_ERROR);
+            if (($receipt['status'] ?? null) !== 'sent') {
+                throw new RuntimeException('A delivery attempt under the prior policy is recorded. Verify delivery before retrying.');
+            }
+            return true;
+        }
         foreach (self::INVOICE_PREFIX as $prefix) {
             if ($disk->exists("{$folder}/{$prefix}-{$period['suffix']}.sent.json")) {
                 return true;
@@ -157,7 +167,7 @@ class GenerateLendingTowerInvoices extends Command
             return true;
         }
 
-        $this->warn("[SKIP] {$company} {$period['month']} was already sent under the cleared-month policy.");
+        $this->warn("[SKIP] {$company} {$period['month']} was already sent under the process-month policy.");
         return false;
     }
 
@@ -252,7 +262,7 @@ class GenerateLendingTowerInvoices extends Command
             }
 
             $azure = $this->connectToEnrollmentDatabase();
-            $enrollments = $this->sqlServerRows($azure, self::CLEARED_ENROLLMENTS_SQL, [$start, $end]);
+            $enrollments = $this->sqlServerRows($azure, self::BILLABLE_ENROLLMENTS_SQL, [$start, $end]);
             $programs = $this->summarizeEnrollments($enrollments);
             $this->printInvoice($programs);
             if ($calculateOnly) {
@@ -371,7 +381,7 @@ class GenerateLendingTowerInvoices extends Command
         $this->newLine();
         foreach ($programs as $company => $program) {
             $this->line('<options=bold>' . self::BILL_TO[$company]['name'] . '</>');
-            $this->row('First payments cleared', number_format(count($program['enrollments'])));
+            $this->row('Enrollments with a cleared first payment', number_format(count($program['enrollments'])));
             $this->row('Enrolled debt', $this->money($program['basis_cents']));
             $this->row('Fee at ' . $this->rateLabel(), $this->money($program['total_cents']));
             if ($program['missing_basis'] !== []) {
@@ -392,7 +402,7 @@ class GenerateLendingTowerInvoices extends Command
             'columns' => ['quantity' => 'Enrolled debt', 'rate' => 'Rate'],
             'lines' => array_map(fn (string $company, array $program): array => [
                 'description' => ($company === 'LDR' ? 'LDR' : 'Progress Law') . ' enrollment fee',
-                'detail' => number_format(count($program['enrollments'])) . " first payments cleared in {$period['month']}",
+                'detail' => number_format(count($program['enrollments'])) . " cleared first payments with a process date in {$period['month']}",
                 'quantity' => $this->money($program['basis_cents']),
                 'rate' => $this->rateLabel(),
                 'amount' => $this->money($program['total_cents']),
@@ -412,21 +422,22 @@ class GenerateLendingTowerInvoices extends Command
             'Enrollments',
             $title,
             sprintf(
-                '%s first payments cleared, enrolled debt %s, fee at %s = %s',
+                '%s cleared first payments, enrolled debt %s, fee at %s = %s',
                 number_format(count($enrollments)),
                 $this->money(array_sum(array_column($programs, 'basis_cents'))),
                 $this->rateLabel(),
                 $this->money(array_sum(array_column($programs, 'total_cents')))
             ),
-            ['LLG ID', 'Client', 'First Payment Cleared', 'Enrolled Debt', 'Program'],
+            ['LLG ID', 'Client', 'First Payment Process Date', 'First Payment Cleared Date', 'Enrolled Debt', 'Program'],
             array_map(fn (array $row): array => [
                 (string) $row['LLG_ID'],
                 (string) ($row['Client'] ?? ''),
+                (string) ($row['First_Payment_Date'] ?? ''),
                 (string) ($row['First_Payment_Cleared_Date'] ?? ''),
                 $this->dollars($row['Debt_Basis'] ?? null),
                 (string) $row['Program'],
             ], $enrollments),
-            [3]
+            [4]
         );
 
         return $book->toBytes();
@@ -467,8 +478,8 @@ class GenerateLendingTowerInvoices extends Command
         if ($live && !$this->shouldSend('LDR', $period, $reissue)) {
             return true;
         }
-        if ($live && !$reissue && $this->hasLegacyDelivery($period)) {
-            throw new RuntimeException('A prior invoice or early send exists for this period. Use --reissue to replace it under the cleared-month policy.');
+        if ($live && $this->hasLegacyDelivery($period) && !$reissue) {
+            throw new RuntimeException('A prior invoice or early send exists for this period. Use --reissue to replace it under the process-month policy.');
         }
 
         $registered = $live ? $this->registerNumber('LDR', $period) : null;
@@ -547,7 +558,7 @@ class GenerateLendingTowerInvoices extends Command
             'total_due' => $document['total_due'],
             'report_name' => self::REPORT_NAMES[$company],
             'from' => $this->liveSender(),
-            'billing_policy' => 'first-payment-cleared-month-v1',
+            'billing_policy' => 'first-payment-process-month-v1',
             'reissue' => $reissue,
         ] + ($registered === null ? [] : ['invoice_number' => $number]);
         if (!$disk->put($marker, json_encode($receipt, JSON_THROW_ON_ERROR))) {
@@ -598,7 +609,7 @@ class GenerateLendingTowerInvoices extends Command
         $e = static fn ($value): string => htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
         $notice = $testNotice === null ? '' : '<p><strong>TEST</strong> ' . $e($testNotice) . '</p>';
         return $notice . '<p>Hello,</p>'
-            . '<p>Please see the attached invoice for first payments cleared in ' . $e($period['month'])
+            . '<p>Please see the attached invoice for cleared first payments with a process date in ' . $e($period['month'])
             . ' for ' . $e(self::BILL_TO[$company]['name']) . '.</p>'
             . '<p>Invoice ' . $e($document['number']) . '<br>Total due ' . $e($document['total_due'])
             . '<br>Due ' . $e($document['due_date']) . '</p>'

@@ -1,10 +1,10 @@
-# Lending Tower cleared-month invoices
+# Lending Tower process-month invoices
 
-Lending Tower issues one invoice to Liberty Debt Relief with separate LDR and Progress Law lines. Each line is 7% of the program's total enrolled debt (`TblEnrollment.Debt_Amount`) for enrollments whose first payment cleared during the selected calendar month. Both line fees are rounded to cents before they are summed.
+Lending Tower issues one invoice to Liberty Debt Relief with separate LDR and Progress Law lines. Each line is 7% of the program's total enrolled debt (`TblEnrollment.Debt_Amount`). Include enrollments with `First_Payment_Date` in the selected Pacific calendar month and a non-null `First_Payment_Cleared_Date` when the invoice runs. Both line fees are rounded to cents before they are summed.
 
-The first-payment due date and cancellation date do not change the billing month or eligibility. Clearances are included from the first day of the selected month up to, but excluding, the first day of the next month. There is no carryover or lookback deduction. The invoice is dated the first day after the billing month in Pacific time.
+The payment sync can keep an earlier returned attempt in `First_Payment_Date`. The clearance is the eligibility check, including clearance in a later calendar month. There is no carryover or lookback deduction. The invoice date is the first day after the billing month in Pacific time.
 
-`--month` selects the clearing month. For example, `--month=2026-10` produces the November 1 invoice and `--month=2026-11` produces the December 1 invoice. `--company=all` and `--company=LDR` both generate the combined invoice and a backup with a Program column.
+`--month` selects the process month. For example, `--month=2026-10` produces the November 1 invoice. In cmd-runner, set the existing automation to **Specific dates**, day **6**, with its Pacific run time after the first-payment sync finishes. Keep the scheduled command as `reports:generate-lending-tower-invoices` so it picks the previous month. The Excel backup shows both dates and the program for each enrollment.
 
 Send one private review email per month to `oduai@libertydebtrelief.com` using the configured invoice sender.
 
@@ -15,11 +15,10 @@ php artisan reports:generate-lending-tower-invoices --month=2026-11 --reissue --
 
 Use `--dry-run` by itself to check totals, or `--save=storage/app/lt-review` without `--dry-run` to save the files locally.
 
-After reviewing the previews, run one live command per month with `LENDING_TOWER_INVOICES_LIVE=true` and the sender mailbox configured. Each command sends a separate email to the Lending Tower Invoice - LDR recipients in `TblReports`.
+Run the October replacement with `LENDING_TOWER_INVOICES_LIVE=true` and the sender mailbox configured. It goes to the Lending Tower Invoice - LDR recipients in `TblReports`. The recurring automation handles November on December 6.
 
 ```sh
 php artisan reports:generate-lending-tower-invoices --month=2026-10 --reissue
-php artisan reports:generate-lending-tower-invoices --month=2026-11 --reissue
 ```
 
 The review and live emails for `--reissue` use the standard invoice wording and attach the invoice PDF and its Excel backup. A completed reissue is skipped on retry. If delivery is uncertain, verify with the mailbox before recovering the recorded attempt.
