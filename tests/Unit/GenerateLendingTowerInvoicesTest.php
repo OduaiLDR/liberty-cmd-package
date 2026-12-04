@@ -144,9 +144,9 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         self::assertSame([], $this->invoke('resolveCompanies', ['PLAW']));
         $invoices = $this->invoke('summarizeEnrollments', [[
             ['LLG_ID' => '001234567890123456', 'Program' => 'LDR', 'Client' => '=Literal Client',
-                'First_Payment_Cleared_Date' => '2026-10-31', 'Debt_Basis' => '1000.50'],
+                'First_Payment_Date' => '2026-10-31', 'First_Payment_Cleared_Date' => '2026-11-03', 'Debt_Basis' => '1000.50'],
             ['LLG_ID' => '0002', 'Program' => 'Progress Law', 'Client' => 'Other Client',
-                'First_Payment_Cleared_Date' => '2026-10-01', 'Debt_Basis' => '2000.00'],
+                'First_Payment_Date' => '2026-10-01', 'First_Payment_Cleared_Date' => '2026-10-02', 'Debt_Basis' => '2000.00'],
         ]]);
         self::assertSame(7004, $invoices['LDR']['total_cents']);
         self::assertSame(14000, $invoices['PLAW']['total_cents']);
@@ -172,14 +172,16 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
             self::assertSame('001234567890123456', $sheet->getCell('A5')->getValue());
             self::assertSame('=Literal Client', $sheet->getCell('B5')->getValue());
             self::assertSame('s', $sheet->getCell('B5')->getDataType());
-            self::assertSame('First Payment Cleared', $sheet->getCell('C4')->getValue());
+            self::assertSame('First Payment Process Date', $sheet->getCell('C4')->getValue());
             self::assertSame('2026-10-31', $sheet->getCell('C5')->getValue());
-            self::assertSame('Enrolled Debt', $sheet->getCell('D4')->getValue());
-            self::assertEquals(3000.50, $sheet->getCell('D7')->getCalculatedValue());
-            self::assertSame('LDR', $sheet->getCell('E5')->getValue());
-            self::assertSame('Progress Law', $sheet->getCell('E6')->getValue());
+            self::assertSame('First Payment Cleared Date', $sheet->getCell('D4')->getValue());
+            self::assertSame('2026-11-03', $sheet->getCell('D5')->getValue());
+            self::assertSame('Enrolled Debt', $sheet->getCell('E4')->getValue());
+            self::assertEquals(3000.50, $sheet->getCell('E7')->getCalculatedValue());
+            self::assertSame('LDR', $sheet->getCell('F5')->getValue());
+            self::assertSame('Progress Law', $sheet->getCell('F6')->getValue());
             self::assertSame(19.0, $sheet->getColumnDimension('A')->getWidth());
-            self::assertSame('A4:E6', $sheet->getAutoFilter()->getRange());
+            self::assertSame('A4:F6', $sheet->getAutoFilter()->getRange());
             self::assertSame('A5', $sheet->getFreezePane());
             $this->assertHiddenGridlines($path, 1);
             $book->disconnectWorksheets();
@@ -188,28 +190,35 @@ final class GenerateLendingTowerInvoicesTest extends TestCase
         }
     }
 
-    public function test_cleared_date_alone_selects_the_billing_month(): void
+    public function test_process_date_selects_the_month_only_for_enrollments_that_have_cleared(): void
     {
         $db = new PDO('sqlite::memory:');
         $db->exec('CREATE TABLE TblEnrollment (LLG_ID TEXT, Client TEXT, Enrollment_Plan TEXT,
             First_Payment_Date TEXT, First_Payment_Cleared_Date TEXT, Cancel_Date TEXT, Sold_Debt DECIMAL, Debt_Amount DECIMAL)');
         $db->exec('CREATE TABLE TblContactsLDR (LLG_ID TEXT)');
         $db->exec('CREATE TABLE TblContactsPLAW (LLG_ID TEXT)');
-        $db->exec("INSERT INTO TblContactsLDR VALUES ('1'), ('2'), ('3')");
-        $db->exec("INSERT INTO TblContactsPLAW VALUES ('4')");
+        $db->exec("INSERT INTO TblContactsLDR VALUES ('1'), ('2'), ('3'), ('5')");
+        $db->exec("INSERT INTO TblContactsPLAW VALUES ('4'), ('6'), ('7')");
         $db->exec("INSERT INTO TblEnrollment VALUES
-            ('1', 'Before', '', '2026-10-01', '2026-10-31', NULL, 100, 200),
-            ('2', 'Boundary', '', '2026-10-01', '2026-11-01', '2026-11-03', 100, 200),
-            ('3', 'After', '', '2026-11-01', '2026-12-01', NULL, 100, 200),
-            ('4', 'PLAW', '', NULL, '2026-11-30', NULL, NULL, 200)");
-        $sql = (new \ReflectionClass(GenerateLendingTowerInvoices::class))->getConstant('CLEARED_ENROLLMENTS_SQL');
-        $sql = str_replace('CONVERT(char(10), e.First_Payment_Cleared_Date, 23)', 'date(e.First_Payment_Cleared_Date)', $sql);
+            ('1', 'Before', '', '2026-10-31', '2026-11-02', NULL, 100, 200),
+            ('2', 'First day', '', '2026-11-01', '2026-11-04', '2026-11-05', 100, 200),
+            ('3', 'Pending', '', '2026-11-14', NULL, NULL, 100, 200),
+            ('4', 'Late clearance', '', '2026-11-30', '2026-12-02', NULL, NULL, 200),
+            ('5', 'After', '', '2026-12-01', '2026-12-03', NULL, 100, 200),
+            ('6', 'Missing process date', '', NULL, '2026-11-28', NULL, 100, 200),
+            ('7', 'October attempt later cleared', '', '2026-10-15', '2026-11-20', NULL, 100, 200)");
+        $sql = (new \ReflectionClass(GenerateLendingTowerInvoices::class))->getConstant('BILLABLE_ENROLLMENTS_SQL');
+        $sql = preg_replace('/CONVERT\(char\(10\), (e\.First_Payment_(?:Cleared_)?Date), 23\)/', 'date($1)', $sql);
         $query = $db->prepare($sql);
         $query->execute(['2026-11-01', '2026-12-01']);
         $rows = $query->fetchAll(PDO::FETCH_ASSOC);
         self::assertSame(['2', '4'], array_column($rows, 'LLG_ID'));
         self::assertSame(['LDR', 'Progress Law'], array_column($rows, 'Program'));
+        self::assertSame(['2026-11-01', '2026-11-30'], array_column($rows, 'First_Payment_Date'));
+        self::assertSame(['2026-11-04', '2026-12-02'], array_column($rows, 'First_Payment_Cleared_Date'));
         self::assertSame([200, 200], array_map('intval', array_column($rows, 'Debt_Basis')));
+        $query->execute(['2026-10-01', '2026-11-01']);
+        self::assertSame(['7', '1'], array_column($query->fetchAll(PDO::FETCH_ASSOC), 'LLG_ID'));
     }
 
     public function test_empty_backup_remains_a_valid_workbook(): void
