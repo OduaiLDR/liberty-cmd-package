@@ -59,7 +59,8 @@ beforeEach(function (): void {
     )');
     $this->connection->statement('CREATE TABLE TblTUData (
         PK INTEGER PRIMARY KEY, ncoaAddr_frstNme TEXT, ncoaAddr_lastNme TEXT, evtg04_finscore INTEGER, DOB TEXT,
-        creditAsOfDate_creditAsOfDate TEXT, blto02_finscore INTEGER, blto02_v001name TEXT, derivedFields1_unsecdebtbalance NUMERIC
+        creditAsOfDate_creditAsOfDate TEXT, blto02_finscore INTEGER, blto02_v001name TEXT, derivedFields1_unsecdebtbalance NUMERIC,
+        ncoaAddr_addrLine1Txt TEXT, SMS_Zip5 TEXT, Creation_Date TEXT
     )');
     $this->connection->table('TblTUData')->insert([
         'PK' => 90, 'ncoaAddr_frstNme' => 'Taylor', 'ncoaAddr_lastNme' => 'Example',
@@ -377,7 +378,7 @@ test('export results reconcile with the headers and populated values actually wr
     $this->connection->table('TblProspects')->where('PK', 7)->update(['State' => null]);
     $this->connection->table('TblProspects')->where('PK', 8)->update(['Current_Debt' => 0]);
     $this->connection->table('TblTUData')->where('PK', 90)->update(['blto02_v001name' => '=1+1']);
-    $this->connection->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT)');
+    $this->connection->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
     $this->connection->table('TblMailers')->insert([
         ['PK' => 90, 'Client' => 'Taylor Example', 'Address' => '1 Former Lane', 'SMS_Zip5' => '90210', 'External_ID' => '1234567890'],
         ['PK' => 91, 'Client' => 'Taylor Example', 'Address' => '10 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => '001234567890'],
@@ -409,7 +410,7 @@ test('export results reconcile with the headers and populated values actually wr
         $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
         Storage::swap($storage);
         $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
-        $cacheManager->shouldReceive('store')->with('database')->andReturn($cache);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
         Cache::swap($cacheManager);
         $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
         $logger->shouldReceive('info')->once()->with('Prospect list exported.', Mockery::on(
@@ -473,6 +474,12 @@ test('export results reconcile with the headers and populated values actually wr
                 ],
                 'states' => ['CA' => 4, 'Blank' => 1],
                 'missing_mailer_id' => 3,
+                // No TU row has an address or a date here, so no one is net new and there is no data age.
+                'report' => [
+                    'newest_tu_file' => null, 'net_new' => 0, 'non_net_new' => 5, 'no_tu_history' => 5,
+                    'litigator_drop_offs' => null, 'dnc_drop_offs' => null, 'data_as_new_as' => null, 'data_as_old_as' => null,
+                    'average_days_since_last_seen' => null, 'average_days_since_first_seen' => null,
+                ],
             ]);
     } finally {
         foreach (['cache', 'filesystem', 'log'] as $accessor) {
@@ -566,12 +573,18 @@ test('campaign exports match the vendor layout and keep one campaign ID per down
         'Client' => 'Morgan Example', 'Phone' => '202.555.0107', 'Current_Debt_Source_PK' => 702,
     ]);
     $this->connection->table('TblProspects')->where('PK', 8)->update(['Address' => '20 Example Lane', 'Zip' => '90210']);
-    $this->connection->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT)');
+    $this->connection->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
+    $this->connection->statement('CREATE TABLE TblMarketing (Drop_Name TEXT, Send_Date TEXT)');
+    $this->connection->table('TblMarketing')->insert([
+        ['Drop_Name' => 'Fall drop', 'Send_Date' => '2026-10-20 00:00:00.000'],
+        ['Drop_Name' => 'Summer drop', 'Send_Date' => '2026-07-01 00:00:00.000'],
+    ]);
     $this->connection->table('TblMailers')->insert([
-        ['PK' => 701, 'Client' => 'Taylor Example', 'Address' => '10 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => '000042'],
-        ['PK' => 702, 'Client' => 'Morgan Example', 'Address' => '1 Former Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'Linked702'],
-        ['PK' => 703, 'Client' => 'Taylor Example', 'Address' => '20 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'MailerA'],
-        ['PK' => 704, 'Client' => 'Taylor Example', 'Address' => '20 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'MailerB'],
+        ['PK' => 701, 'Client' => 'Taylor Example', 'Address' => '10 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => '000042', 'Drop_Name' => 'Fall drop'],
+        ['PK' => 702, 'Client' => 'Morgan Example', 'Address' => '1 Former Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'Linked702', 'Drop_Name' => 'Fall drop'],
+        // Mailed twice: the newer mailing's ID wins even though its row is older.
+        ['PK' => 703, 'Client' => 'Taylor Example', 'Address' => '20 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'MailerA', 'Drop_Name' => 'Fall drop'],
+        ['PK' => 704, 'Client' => 'Taylor Example', 'Address' => '20 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'MailerB', 'Drop_Name' => 'Summer drop'],
     ]);
 
     $id = '11111111-1111-4111-8111-111111111111';
@@ -591,12 +604,15 @@ test('campaign exports match the vendor layout and keep one campaign ID per down
         'campaign' => $campaign,
     ]);
     $cache = Mockery::mock(\Illuminate\Cache\CacheManager::class);
-    $cache->shouldReceive('store')->with('database')->andReturn($store);
+    $cache->shouldReceive('store')->with('prospect-lists')->andReturn($store);
     Cache::swap($cache);
     $parts = [];
+    $raw = [];
     $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
     $disk->shouldReceive('put')->times(2)->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
-        ->andReturnUsing(function (string $path, $stream) use (&$parts): bool {
+        ->andReturnUsing(function (string $path, $stream) use (&$parts, &$raw): bool {
+        $raw[$path] = stream_get_contents($stream);
+        rewind($stream);
         while (($row = fgetcsv($stream, escape: '')) !== false) {
             $parts[$path][] = $row;
         }
@@ -632,17 +648,26 @@ test('campaign exports match the vendor layout and keep one campaign ID per down
         expect($firstId)->toMatch('/\A[0-9]+\z/')
             ->and($secondId)->toMatch('/\A[0-9]+\z/')->not->toBe($firstId)
             ->and(ProspectListExportFiles::reserve($key, 1, $assignedMailerId))->toBe($firstId)
+            // Each person's TU debt rounded up to the next $1,000; Morgan's debt comes from a mailer, so it has no TU amount.
             ->and($parts[ProspectListRuns::artifact($key, 1)])->toBe([
                 $headers,
-                [$firstId, 'Taylor', 'Example', 'US', 'CA', '(202) 555-0101', $assignedMailerId ?? '000042', 'Direct Mail', ''],
+                [$firstId, 'Taylor', 'Example', 'US', 'CA', '(202) 555-0101', $assignedMailerId ?? '000042', 'Direct Mail', '17000'],
                 [$firstId, 'Morgan', 'Example', 'US', 'CA', '(202) 555-0107', $assignedMailerId ?? 'Linked702', 'Direct Mail', ''],
             ])
             ->and($parts[ProspectListRuns::artifact($key, 2)])->toBe([
                 $headers,
-                [$secondId, 'Taylor', 'Example', 'US', 'CA', '(555) 123-4567', $assignedMailerId ?? '', 'Direct Mail', ''],
+                [$secondId, 'Taylor', 'Example', 'US', 'CA', '(555) 123-4567', $assignedMailerId ?? 'MailerA', 'Direct Mail', '17000'],
             ])
-            ->and($store->get($key)['export_summary']['invalid_mobile'])->toBe(1)
-            ->and($store->get($key)['export_summary']['missing_mailer_id'])->toBe($assignedMailerId === null ? 1 : 0)
+            // Byte for byte like the campaign file Sam sent: every value quoted, Windows line endings, no BOM.
+            ->and($raw[ProspectListRuns::artifact($key, 2)])->toBe(
+                '"campaign_id","first_name","last_name","country_code","state_code","mobile_number","external_system_id","source","personal_loan_amount"'."\r\n"
+                .'"'.$secondId.'","Taylor","Example","US","CA","(555) 123-4567","'.($assignedMailerId ?? 'MailerA').'","Direct Mail","17000"'."\r\n",
+            )
+            // Without a phone or a mailing, person 5 is left out: for having no mailer ID when IDs are looked up, which
+            // is checked first, and otherwise for having no US mobile number.
+            ->and($store->get($key)['export_summary']['invalid_mobile'])->toBe($assignedMailerId === null ? 0 : 1)
+            ->and($store->get($key)['export_summary']['no_mailer_id'] ?? null)->toBe($assignedMailerId === null ? 1 : null)
+            ->and($store->get($key)['export_summary']['missing_mailer_id'])->toBe(0)
             ->and($this->connection->table('TblProspects')->where('PK', 5)->value('Latest_Export_Date'))->toBeNull()
             ->and($this->connection->table('TblProspects')->where('PK', 1)->value('Latest_Export_Date'))->not->toBeNull();
 
@@ -668,15 +693,20 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
     config([
         'prospect-list-builder.disk' => 'fixture',
         'prospect-list-builder.stamp_exports' => true,
-        'prospect-list-builder.tcpa_scrub' => ['enabled' => false, 'username' => 'fixture-user', 'password' => 'fixture-pass'],
+        'prospect-list-builder.tcpa_scrub' => [
+            'enabled' => false, 'username' => 'fixture-user', 'password' => 'fixture-pass',
+            'federal_dnc_area_codes' => $scenario === 'federal dnc' ? 'all' : '',
+        ],
     ]);
+    $clears = in_array($scenario, ['successful', 'federal dnc'], true);
     $this->connection->table('TblProspects')->where('PK', 1)->update(['Phone' => '+1 (202) 555-0101']);
     $this->connection->table('TblProspects')->where('PK', 5)->update(['Phone' => '2025550102', 'Latest_Export_Date' => null]);
     $this->connection->table('TblProspects')->where('PK', 6)->update(['Phone' => 'not a phone']);
     $this->connection->table('TblProspects')->where('PK', 7)->update(['Phone' => '2025550101', 'Client' => 'Taylor Duplicate Phone']);
-    $this->connection->table('TblProspects')->where('PK', 8)->update(['Phone' => '2025550103']);
+    // No one is left to take the place of a dropped row; replacing them is tested on its own.
+    $this->connection->table('TblProspects')->where('PK', 8)->delete();
 
-    $results = [['phone_number' => '2025550102', 'clean' => 0, 'is_bad_number' => true]];
+    $results = [['phone_number' => '2025550102', 'clean' => 0, 'is_bad_number' => true, 'status_array' => ['federal_dnc']]];
     if ($scenario !== 'incomplete') {
         $results[] = ['phone_number' => 2025550101, 'clean' => $scenario === 'no clears' ? '0' : '1'];
     }
@@ -694,8 +724,8 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
         $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
         $put = $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'));
         $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))
-            ->times($scenario === 'successful' ? 1 : 0)->andReturn(true);
-        if ($scenario === 'successful') {
+            ->times($clears ? 1 : 0)->andReturn(true);
+        if ($clears) {
             $put->once()->andReturnUsing(function (string $path, $stream) use (&$csvRows): bool {
                 while (($row = fgetcsv($stream, escape: '')) !== false) {
                     $csvRows[] = $row;
@@ -710,7 +740,7 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
         $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
         Storage::swap($storage);
         $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
-        $cacheManager->shouldReceive('store')->with('database')->andReturn($cache);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
         Cache::swap($cacheManager);
         $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
         $logger->shouldReceive('info')->times($scenario === 'incomplete' ? 0 : 1);
@@ -727,10 +757,11 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
             $job->handle($this->prospects);
             $run = $cache->get($key);
             expect($run['status'])->toBe('completed')
-                ->and($run['count'])->toBe($scenario === 'successful' ? 2 : 0)
+                ->and($run['count'])->toBe($clears ? 2 : 0)
                 ->and($run['export_summary']['tcpa_scrub'])->toBe([
-                    'matched' => $scenario === 'successful' ? 1 : 3,
+                    'matched' => $clears ? 1 : 3,
                     'invalid_phone' => 1,
+                    ...($scenario === 'federal dnc' ? ['federal_dnc' => 1, 'outside_area_codes' => 0] : []),
                 ]);
         }
 
@@ -738,11 +769,12 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
         $http->assertSent(static fn ($request): bool => $request->url() === $endpoint
             && $request->hasHeader('Authorization', 'Basic '.base64_encode('fixture-user:fixture-pass'))
             && $request->data() === [
-                'phones' => '["2025550101","2025550102"]', 'type' => 'tcpa', 'small_list' => 'true', 'sub_user' => 'list-builder',
+                'phones' => '["2025550101","2025550102"]', 'type' => $scenario === 'federal dnc' ? '["tcpa","dnc_fed"]' : 'tcpa',
+                'small_list' => 'true', 'sub_user' => 'list-builder',
             ]);
-        expect($csvRows)->toBe($scenario === 'successful' ? [['Full Name'], ['Taylor Example'], ['Taylor Duplicate Phone']] : [])
+        expect($csvRows)->toBe($clears ? [['Full Name'], ['Taylor Example'], ['Taylor Duplicate Phone']] : [])
             ->and($this->connection->table('TblProspects')->whereNotNull('Latest_Export_Date')->orderBy('PK')->pluck('PK')->all())
-            ->toBe($scenario === 'successful' ? [1, 7] : []);
+            ->toBe($clears ? [1, 7] : []);
     } finally {
         Carbon::setTestNow();
         foreach (['cache', 'filesystem', 'log'] as $accessor) {
@@ -751,7 +783,55 @@ test('TCPA screening runs before publishing the selected CSV columns and stamps 
         Facade::setFacadeApplication($previousApplication);
         Mockery::close();
     }
-})->with(['successful', 'incomplete', 'no clears']);
+})->with(['successful', 'incomplete', 'no clears', 'federal dnc']);
+
+test('Federal DNC screening sends only numbers in the paid area codes and counts why each row dropped', function (): void {
+    config(['prospect-list-builder.tcpa_scrub' => [
+        'username' => 'fixture-user', 'password' => 'fixture-pass', 'federal_dnc_area_codes' => '202, 310',
+    ]]);
+    $http = new HttpFactory();
+    $http->preventStrayRequests()->fake(['https://api.tcpalitigatorlist.com/scrub/phones/' => HttpFactory::response(['results' => [
+        ['phone_number' => '2025550101', 'clean' => 1],
+        ['phone_number' => '2025550102', 'clean' => 0, 'is_bad_number' => true, 'status_array' => ['federal_dnc', 'tcpa']],
+        ['phone_number' => '3105550103', 'clean' => 0, 'is_bad_number' => true, 'status_array' => ['tcpa']],
+    ]])]);
+
+    $result = (new TcpaLitigatorScrubber($http))->filter(collect([
+        (object) ['phone' => '2025550101'], (object) ['phone' => '(202) 555-0102'], (object) ['phone' => '3105550103'],
+        (object) ['phone' => '4155550104'], (object) ['phone' => 'not a phone'], (object) ['phone' => '202-555-0102'],
+    ]));
+
+    expect($result['rows']->keys()->all())->toBe([0])
+        ->and(array_diff_key($result, ['rows' => true]))->toBe([
+            'matched' => 3, 'invalid_phone' => 1, 'federal_dnc' => 2, 'outside_area_codes' => 1,
+        ]);
+    $http->assertSentCount(1);
+    $http->assertSent(static fn ($request): bool => $request->data() === [
+        'phones' => '["2025550101","2025550102","3105550103"]', 'type' => '["tcpa","dnc_fed"]',
+        'small_list' => 'true', 'sub_user' => 'list-builder',
+    ]);
+});
+
+test('Federal DNC area codes turn screening on by themselves and must be valid', function (): void {
+    config(['prospect-list-builder.tcpa_scrub' => [
+        'enabled' => false, 'username' => 'fixture-user', 'password' => 'fixture-pass', 'federal_dnc_area_codes' => 'ALL',
+    ]]);
+    expect(TcpaLitigatorScrubber::required())->toBeTrue()
+        ->and(ProspectListFields::catalog())->toMatchArray(['tcpa_scrub' => true, 'federal_dnc_scrub' => true]);
+
+    $http = new HttpFactory();
+    $http->preventStrayRequests();
+    foreach (['202,31', '202;310', 'true'] as $setting) {
+        config(['prospect-list-builder.tcpa_scrub.federal_dnc_area_codes' => $setting]);
+        expect(fn () => (new TcpaLitigatorScrubber($http))->filter(collect([(object) ['phone' => '2025550101']])))
+            ->toThrow(TcpaScrubUnavailable::class, 'area code setting is invalid');
+    }
+    $http->assertNothingSent();
+
+    config(['prospect-list-builder.tcpa_scrub.federal_dnc_area_codes' => ' ']);
+    expect(TcpaLitigatorScrubber::required())->toBeFalse()
+        ->and(ProspectListFields::catalog())->toMatchArray(['tcpa_scrub' => false, 'federal_dnc_scrub' => false]);
+});
 
 test('the TCPA scrub rejects ambiguous or unsuccessful vendor responses', function (array $body, int $status): void {
     config(['prospect-list-builder.tcpa_scrub' => ['username' => 'fixture-user', 'password' => 'fixture-pass']]);
@@ -811,7 +891,7 @@ test('count progress advances only after the corresponding work and keeps failed
     try {
         $cache = new CacheRepository(new ArrayStore());
         $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
-        $cacheManager->shouldReceive('store')->with('database')->andReturn($cache);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
         Cache::swap($cacheManager);
 
         $key = ProspectListRuns::key('lendingtower', 'actor', 'count');
@@ -1032,4 +1112,259 @@ test('Azure age filters bind date bounds and parse the TU text field', function 
         ->and($queries[0]['bindings'])->toContain('100000')
         ->and($queries[1]['query'])->toContain('outer apply', '[mail_match].[found] is not null', 'OPTION (MAXDOP 1)')
         ->not->toContain('exists (');
+});
+
+test('a person mailed more than once gets the ID of the most recent mailing that already went out', function (): void {
+    Carbon::setTestNow(Carbon::parse('2026-12-02 09:00:00', 'America/Los_Angeles'));
+    try {
+        $db = $this->connection;
+        $db->table('TblProspects')->whereIn('PK', [1, 5, 6, 8])->update(['Address' => '10 Example Lane', 'Zip' => '90210-1234']);
+        $db->table('TblProspects')->where('PK', 5)->update(['Client' => 'Only Unsent']);
+        $db->table('TblProspects')->where('PK', 6)->update(['Client' => 'No Dates']);
+        $db->table('TblProspects')->where('PK', 8)->update(['Client' => 'One Id Twice']);
+        $db->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
+        $db->statement('CREATE TABLE TblMarketing (Drop_Name TEXT, Send_Date TEXT)');
+        $db->table('TblMarketing')->insert([
+            ['Drop_Name' => 'Spring', 'Send_Date' => '2026-04-01 00:00:00.000'],
+            ['Drop_Name' => 'Autumn', 'Send_Date' => '2026-08-01 00:00:00.000'],
+            ['Drop_Name' => 'Autumn', 'Send_Date' => '2026-09-01 00:00:00.000'],
+            ['Drop_Name' => 'Next', 'Send_Date' => '2027-01-15 00:00:00.000'],
+            ['Drop_Name' => 'Undated', 'Send_Date' => null],
+        ]);
+        $mailer = static fn (int $pk, string $client, string $id, ?string $drop): array => [
+            'PK' => $pk, 'Client' => $client, 'Address' => '10 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => $id, 'Drop_Name' => $drop,
+        ];
+        $db->table('TblMailers')->insert([
+            $mailer(1, 'Taylor Example', '1000000001', 'Spring'),
+            $mailer(2, 'Taylor Example', '1000000002', 'Autumn'),
+            $mailer(3, 'Taylor Example', '1000000003', 'Next'),
+            $mailer(4, 'Taylor Example', '1000000004', 'Unknown drop'),
+            $mailer(5, 'Taylor Example', '  ', 'Next'),
+            $mailer(6, 'Only Unsent', '2000000001', 'Undated'),
+            $mailer(7, 'Only Unsent', '2000000002', 'Next'),
+            $mailer(8, 'No Dates', '3000000001', null),
+            $mailer(9, 'No Dates', '3000000002', 'Unknown drop'),
+            $mailer(10, 'One Id Twice', ' 4000000001 ', 'Spring'),
+            $mailer(11, 'One Id Twice', '4000000001', 'Autumn'),
+        ]);
+        $db->enableQueryLog();
+
+        $ids = $this->prospects->existingMailerIds([1, 5, 6, 8]);
+        ksort($ids);
+        $this->prospects->existingMailerIds([1]);
+        $marketingQueries = array_filter($db->getQueryLog(), static fn (array $query): bool => str_contains($query['query'], 'TblMarketing'));
+
+        // Sent mailings beat undated ones, which beat mailings still to go out; ties go to the newest mailer row.
+        expect($ids)->toBe([1 => '1000000002', 5 => '2000000001', 6 => '3000000002', 8 => '4000000001'])
+            ->and($marketingQueries)->toHaveCount(1);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('a screened export cannot ask for more rows than the configured limit', function (): void {
+    $validator = new Factory(new Translator(new ArrayLoader(), 'en'));
+    $errors = static function (int $rows) use ($validator): array {
+        $request = ProspectListRequest::create('/', 'POST', [
+            'id' => '219ac986-0235-704b-9343-1c8c2850a3a0', 'count_id' => '219ac986-0235-704b-9343-1c8c2850a3a1',
+            'filters' => [], 'columns' => ['phone'], 'row_limit' => $rows,
+        ]);
+        $request->setRouteResolver(static fn () => (new \Illuminate\Routing\Route(['POST'], 'exports', []))->name('cmd.prospect-list.exports'));
+
+        return $validator->make($request->all(), $request->rules(), $request->messages())->errors()->get('row_limit');
+    };
+
+    config(['prospect-list-builder.tcpa_scrub' => ['enabled' => false, 'max_export_rows' => 10_000]]);
+    expect($errors(10_001))->toBe([])
+        ->and(TcpaLitigatorScrubber::maxExportRows())->toBeNull()
+        ->and(ProspectListFields::catalog()['tcpa_max_export_rows'])->toBeNull();
+
+    config(['prospect-list-builder.tcpa_scrub.enabled' => true]);
+    expect($errors(10_000))->toBe([])
+        ->and($errors(10_001))->toBe(['A screened export can include up to 10,000 rows. Enter a smaller row count.'])
+        ->and(ProspectListFields::catalog()['tcpa_max_export_rows'])->toBe(10_000);
+
+    config(['prospect-list-builder.tcpa_scrub.max_export_rows' => 0]);
+    expect(TcpaLitigatorScrubber::maxExportRows())->toBe(200_000);
+});
+
+test('List Builder runs and locks keep their own tables, so clearing the app cache on a deploy leaves them', function (): void {
+    $migration = require __DIR__.'/../../database/prospect-list-migrations/2026_12_02_000001_create_prospect_list_runs_table.php';
+    $migration->up();
+    $migration->up();
+    $this->connection->statement('CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT, expiration INTEGER)');
+    $appCache = new CacheRepository(new \Illuminate\Cache\DatabaseStore($this->connection, 'cache'));
+    $settings = ProspectListRuns::storeConfig(['connection' => 'cache-connection', 'lock_connection' => null, 'table' => 'cache']);
+    $runs = new CacheRepository(new \Illuminate\Cache\DatabaseStore($this->connection, $settings['table'], '', $settings['lock_table']));
+
+    $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+    $runs->put($key, ['status' => 'pending'], ProspectListRuns::RETENTION_SECONDS);
+    $appCache->put('other', 'value', 60);
+    $lock = $runs->lock('prospect-list:shared-export', 60);
+    expect($lock->get())->toBeTrue();
+
+    // `optimize:clear` empties the app's default store.
+    $appCache->flush();
+
+    expect($settings)->toBe([
+        'driver' => 'database', 'connection' => 'cache-connection', 'table' => 'prospect_list_runs',
+        'lock_connection' => null, 'lock_table' => 'prospect_list_run_locks',
+    ])
+        ->and(ProspectListRuns::STORE)->toBe('prospect-lists')
+        ->and($appCache->get('other'))->toBeNull()
+        ->and($runs->get($key))->toBe(['status' => 'pending'])
+        ->and($runs->lock('prospect-list:shared-export', 60)->get())->toBeFalse();
+    $lock->release();
+    expect($runs->lock('prospect-list:shared-export', 60)->get())->toBeTrue();
+});
+
+test('net new people from the newest TU file go first, dropped rows are replaced, and the file carries its report', function (): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture',
+        'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass', 'federal_dnc_area_codes' => 'all'],
+    ]);
+    $db = $this->connection;
+    // SQL Server hands back numbers as text; so does this test, as the export must work with either.
+    $db->getPdo()->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, true);
+    $db->table('TblProspects')->delete();
+    $db->table('TblTUData')->delete();
+    $person = ['Email' => '', 'State' => 'CA', 'Contacted' => 0, 'Opt_Out' => 0, 'Invalid_Phone' => 0, 'Latest_Export_Date' => null,
+        'Last_SMS_Date' => null, 'Current_Debt' => 20000, 'Current_Debt_Source' => 'TblTUData'];
+    $people = [
+        // PK => [name, address, zip, added, phone, TU row for the debt]
+        101 => ['Ava North', '1 A St', '90001', '2026-12-01', '2025550101', 206],
+        102 => ['Ben East', '2 B St', '90002', '2026-12-01', '2025550102', 207],
+        103 => ['Cal West', '3 C St', '02134-0001', '2026-12-01', '2025550103', 208],
+        104 => ['Dee South', '4 D St', '90004', '2026-12-01', '2025550104', 209],
+        105 => ['Fay Old', '5 E St', '90005', '2026-11-01', '2025550105', 203],
+        106 => ['Gus Mail', '6 F St', '90006', '2026-12-02', '2025550106', null],
+        107 => ['Hal Late', '7 G St', '90007', '2026-10-01', '2025550107', 204],
+    ];
+    foreach ($people as $pk => [$name, $address, $zip, $added, $phone, $tuRow]) {
+        $db->table('TblProspects')->insert([...$person, 'PK' => $pk, 'Client' => $name, 'Address' => $address, 'Zip' => $zip,
+            'Creation_Date' => $added, 'Phone' => $phone, 'Current_Debt_Source_PK' => $tuRow]);
+    }
+    $tu = static fn (int $pk, string $first, string $last, string $address, string $zip, string $date): array => [
+        'PK' => $pk, 'ncoaAddr_frstNme' => $first, 'ncoaAddr_lastNme' => $last, 'ncoaAddr_addrLine1Txt' => $address,
+        'SMS_Zip5' => $zip, 'Creation_Date' => $date.' 00:00:00.000', 'derivedFields1_unsecdebtbalance' => 15000.5,
+    ];
+    $db->table('TblTUData')->insert([
+        $tu(201, 'BEN', 'EAST', '2 B ST', '90002', '2026-10-15'),
+        $tu(202, 'HAL', 'LATE', '7 G St', '90007', '2026-10-15'),
+        // A TU row from before Nov 3 keeps a zip that starts with 0 as four digits.
+        $tu(203, 'Cal', 'West', '3 C St', '2134', '2026-11-10'),
+        $tu(203 + 100, 'Fay', 'Old', '5 E St', '90005', '2026-11-10'),
+        $tu(204, 'Hal', 'Late', '7 G St', '90007', '2026-11-10'),
+        $tu(206, 'Ava', 'North', '1 A St', '90001', '2026-12-01'),
+        $tu(207, 'Ben', 'East', '2 B St', '90002', '2026-12-01'),
+        $tu(208, 'Cal', 'West', '3 C St', '02134', '2026-12-01'),
+        $tu(209, 'Dee', 'South', '4 D St', '90004', '2026-12-01'),
+        // Someone else at Dee's address is not Dee's history.
+        $tu(210, 'Eve', 'South', '4 D St', '90004', '2026-10-15'),
+    ]);
+    $db->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
+    $db->statement('CREATE TABLE TblMarketing (Drop_Name TEXT, Send_Date TEXT)');
+    $db->table('TblMarketing')->insert(['Drop_Name' => 'Fall drop', 'Send_Date' => '2026-10-20 00:00:00.000']);
+    foreach ($people as $pk => [$name, $address, $zip]) {
+        if ($pk !== 102) {
+            $db->table('TblMailers')->insert(['PK' => 700 + $pk, 'Client' => $name, 'Address' => $address, 'SMS_Zip5' => substr($zip, 0, 5),
+                'External_ID' => (string) (9_000_000_000 + $pk), 'Drop_Name' => 'Fall drop']);
+        }
+    }
+
+    // Cal is on the litigator list, Fay on the Federal DNC list; everyone else is clean.
+    $endpoint = 'https://api.tcpalitigatorlist.com/scrub/phones/';
+    $screened = [];
+    $http = new HttpFactory();
+    $http->preventStrayRequests()->fake([$endpoint => static function ($request) use (&$screened) {
+        $phones = json_decode($request->data()['phones'], true, flags: JSON_THROW_ON_ERROR);
+        $screened[] = $phones;
+
+        return HttpFactory::response(['results' => array_map(static fn (string $phone): array => match ($phone) {
+            '2025550103' => ['phone_number' => $phone, 'clean' => 0, 'status_array' => ['tcpa']],
+            '2025550105' => ['phone_number' => $phone, 'clean' => 0, 'status_array' => ['federal_dnc']],
+            default => ['phone_number' => $phone, 'clean' => 1],
+        }, $phones)]);
+    }]);
+    Container::getInstance()->instance(TcpaLitigatorScrubber::class, new TcpaLitigatorScrubber($http));
+
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-04 12:00:00', 'America/Los_Angeles'));
+    try {
+        $raw = null;
+        $store = new CacheRepository(new ArrayStore());
+        $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+            ->andReturnUsing(function (string $path, $stream) use (&$raw): bool {
+                $raw = stream_get_contents($stream);
+
+                return true;
+            });
+        $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->andReturn(true);
+        $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+        $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+        Storage::swap($storage);
+        $cache = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+        $cache->shouldReceive('store')->with('prospect-lists')->andReturn($store);
+        Cache::swap($cache);
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('info')->once()->with('Prospect list exported.', Mockery::on(
+            static fn (array $context): bool => $context['rows_offered'] === 7 && $context['no_mailer_id'] === 1
+                && ! str_contains(json_encode($context, JSON_THROW_ON_ERROR), 'North'),
+        ));
+        Log::swap($logger);
+
+        $id = '22222222-2222-4222-8222-222222222222';
+        $key = ProspectListRuns::key('lendingtower', 'actor', $id);
+        $store->put($key, ['id' => $id, 'kind' => 'export', 'status' => 'pending', 'campaign' => ['source' => 'mailers']]);
+        // "Most recent records first" is off: net new people still come first.
+        $job = new BuildProspectList($key, 'lendingtower', 'actor', $id, [], array_keys(ProspectCampaignCsv::COLUMNS), '2026-12-04', 4, requireTcpaScrub: true);
+        $job->handle($this->prospects);
+
+        $run = $store->get($key);
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        $line = static fn (string $first, string $last, string $phone, int $pk, string $amount): string => '"'.$campaignId.'","'.$first.'","'.$last.'","US","CA","'
+            .$phone.'","'.(9_000_000_000 + $pk).'","mailers","'.$amount.'"'."\r\n";
+        expect($this->prospects->latestTuFileDate())->toBe('2026-12-01')
+            // Ava and Dee were first seen in the newest file; Ben has no mailer ID, Cal and Fay drop at screening, and
+            // Gus (no TU row) and Hal take their places so the file still has the four rows asked for.
+            ->and($raw)->toBe('"campaign_id","first_name","last_name","country_code","state_code","mobile_number","external_system_id","source","personal_loan_amount"'."\r\n"
+                .$line('Ava', 'North', '(202) 555-0101', 101, '16000')
+                .$line('Dee', 'South', '(202) 555-0104', 104, '16000')
+                .$line('Gus', 'Mail', '(202) 555-0106', 106, '')
+                .$line('Hal', 'Late', '(202) 555-0107', 107, '16000'))
+            ->and($screened)->toBe([['2025550101', '2025550104'], ['2025550103'], ['2025550105', '2025550106'], ['2025550107']])
+            ->and($run['count'])->toBe(4)
+            ->and($run['export_summary']['no_mailer_id'])->toBe(1)
+            ->and($run['export_summary']['tcpa_scrub'])->toBe(['matched' => 2, 'invalid_phone' => 0, 'federal_dnc' => 1, 'outside_area_codes' => 0])
+            ->and($run['export_summary']['report'])->toBe([
+                'newest_tu_file' => '2026-12-01',
+                'net_new' => 2,
+                'non_net_new' => 2,
+                'no_tu_history' => 1,
+                'litigator_drop_offs' => 1,
+                'dnc_drop_offs' => 1,
+                'data_as_new_as' => '2026-12-01',
+                'data_as_old_as' => '2026-11-10',
+                // Hal only: last seen Nov 10 and first seen Oct 15, counted from Dec 4.
+                'average_days_since_last_seen' => 24.0,
+                'average_days_since_first_seen' => 50.0,
+            ])
+            ->and($db->table('TblProspects')->whereNotNull('Latest_Export_Date')->orderBy('PK')->pluck('PK')->map(static fn (mixed $pk): int => (int) $pk)->all())->toBe([101, 104, 106, 107])
+            ->and($this->prospects->tuHistory([102, 103, 104, 105, 106]))->toBe([
+                102 => ['2026-10-15', '2026-12-01'],
+                103 => ['2026-11-10', '2026-12-01'],
+                104 => ['2026-12-01', '2026-12-01'],
+                105 => ['2026-11-10', '2026-11-10'],
+            ]);
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
 });

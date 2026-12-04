@@ -22,7 +22,10 @@ final class ProspectListCsvFiles
     private bool $uploadAttempted = false;
     private string $campaignId;
 
-    /** @param list<string> $headers */
+    /**
+     * @param list<string> $headers
+     * @param bool $quoteAll every value in quotes and Windows line endings, like the campaign file Sam sent (Dec 4, 2026)
+     */
     public function __construct(
         private FilesystemAdapter $disk,
         private string $key,
@@ -30,6 +33,7 @@ final class ProspectListCsvFiles
         private ?int $rowsPerFile,
         private ?string $mailerId = null,
         private ?int $campaignColumnIndex = null,
+        private bool $quoteAll = false,
     ) {}
 
     public function write(array $row, int $prospectId): void
@@ -41,7 +45,7 @@ final class ProspectListCsvFiles
             $row[$this->campaignColumnIndex] = $this->campaignId;
         }
         $membershipLine = $prospectId."\n";
-        if (fputcsv($this->stream, $row, escape: '') === false
+        if (! $this->writeLine($row)
             || fwrite($this->membership, $membershipLine) !== strlen($membershipLine)) {
             throw new RuntimeException('Unable to write the prospect list.');
         }
@@ -103,9 +107,19 @@ final class ProspectListCsvFiles
         $this->membership = $membership;
         $this->rowsInFile = 0;
         $this->campaignId = ProspectListExportFiles::reserve($this->key, $this->fileCount + 1, $this->mailerId);
-        if (fputcsv($this->stream, $this->headers, escape: '') === false) {
+        if (! $this->writeLine($this->headers)) {
             throw new RuntimeException('Unable to write the prospect list headers.');
         }
+    }
+
+    private function writeLine(array $values): bool
+    {
+        if (! $this->quoteAll) {
+            return fputcsv($this->stream, $values, escape: '') !== false;
+        }
+        $line = implode(',', array_map(static fn (mixed $value): string => '"'.str_replace('"', '""', (string) $value).'"', $values))."\r\n";
+
+        return fwrite($this->stream, $line) === strlen($line);
     }
 
     private function upload(): void

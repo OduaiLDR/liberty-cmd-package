@@ -18,7 +18,7 @@ final class ProspectCampaignCsv
         'personal_loan_amount' => 'number',
     ];
 
-    public const PROSPECT_COLUMNS = ['first_name', 'last_name', 'state', 'phone'];
+    public const PROSPECT_COLUMNS = ['first_name', 'last_name', 'state', 'phone', 'personal_loan_amount'];
 
     public static function rules(): array
     {
@@ -48,6 +48,11 @@ final class ProspectCampaignCsv
         }
 
         $state = strtoupper(trim((string) $prospect->state));
+        // Without one amount for the whole file, each person's TU debt rounded up to the next $1,000, as the column export.
+        $loanAmount = trim((string) ($campaign['personal_loan_amount'] ?? ''));
+        if ($loanAmount === '') {
+            $loanAmount = (string) (ProspectListFields::csvCell($prospect, 'personal_loan_amount', 'number') ?? '');
+        }
 
         return [
             '', // The file writer fills the campaign ID after choosing the file part.
@@ -58,7 +63,7 @@ final class ProspectCampaignCsv
             sprintf('(%s) %s-%s', substr($phone, 0, 3), substr($phone, 3, 3), substr($phone, 6)),
             $campaign['mailer_id'] ?? ProspectListFields::escapeCsvText(trim($existingMailerId ?? '')),
             $campaign['source'],
-            $campaign['personal_loan_amount'] ?? '',
+            $loanAmount,
         ];
     }
 }

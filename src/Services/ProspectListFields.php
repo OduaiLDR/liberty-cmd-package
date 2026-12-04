@@ -152,12 +152,18 @@ final class ProspectListFields
         return [
             'columns' => $columns,
             'campaign_columns' => ProspectCampaignCsv::catalog(),
+            // The campaign file is ready to send as it is: each person's loan amount, a mailer ID on every row, all quoted.
+            'campaign_file' => true,
+            // Every export carries the short report (net news, drop offs, data age).
+            'export_report' => true,
             'age_filter' => self::birthDateColumn() !== null,
             'fresh_mailed_filter' => true,
             'record_recency_filters' => true,
             'export_suppression' => (bool) config('prospect-list-builder.stamp_exports'),
             'exclusion_overrides' => config('prospect-list-builder.allow_exclusion_overrides', false),
-            'tcpa_scrub' => (bool) config('prospect-list-builder.tcpa_scrub.enabled'),
+            'tcpa_scrub' => TcpaLitigatorScrubber::required(),
+            'federal_dnc_scrub' => TcpaLitigatorScrubber::federalDncConfigured(),
+            'tcpa_max_export_rows' => TcpaLitigatorScrubber::maxExportRows(),
             'data_source' => config('prospect-list-builder.data_source'),
         ];
     }

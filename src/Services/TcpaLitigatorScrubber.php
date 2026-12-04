@@ -16,25 +16,79 @@ final class TcpaLitigatorScrubber
 
     public function __construct(private Factory $http) {}
 
-    /** @return array{rows: Collection, matched: int, invalid_phone: int} */
-    public function filter(Collection $rows): array
+    /** Exports are screened when the litigator scrub is on or Federal DNC area codes are set. */
+    public static function required(): bool
     {
-        $phonesByRow = $rows->map(static fn (object $row): ?string => ProspectListFields::usPhoneDigits($row->phone));
-        $phones = $phonesByRow->filter()->uniqueStrict()->values()->all();
-        $decisions = $phones === [] ? [] : $this->decisions($phones);
-
-        $eligible = $rows->filter(static function (object $row, int $index) use ($phonesByRow, $decisions): bool {
-            $phone = $phonesByRow[$index];
-
-            return $phone !== null && $decisions[$phone];
-        });
-        $invalid = $phonesByRow->filter(static fn (?string $phone): bool => $phone === null)->count();
-
-        return ['rows' => $eligible, 'matched' => $rows->count() - $eligible->count() - $invalid, 'invalid_phone' => $invalid];
+        return (bool) config('prospect-list-builder.tcpa_scrub.enabled') || self::federalDncConfigured();
     }
 
-    /** @param list<string> $phones @return array<string, bool> */
-    private function decisions(array $phones): array
+    public static function federalDncConfigured(): bool
+    {
+        return trim((string) config('prospect-list-builder.tcpa_scrub.federal_dnc_area_codes', '')) !== '';
+    }
+
+    /** The most rows one screened export may ask for, or null when exports are not screened. */
+    public static function maxExportRows(): ?int
+    {
+        if (! self::required()) {
+            return null;
+        }
+        $limit = (int) config('prospect-list-builder.tcpa_scrub.max_export_rows', 200_000);
+
+        return $limit > 0 ? $limit : 200_000;
+    }
+
+    /** @return array{rows: Collection, matched: int, invalid_phone: int, federal_dnc?: int, outside_area_codes?: int} */
+    public function filter(Collection $rows): array
+    {
+        $areaCodes = self::federalDncAreaCodes();
+        $phonesByRow = $rows->map(static fn (object $row): ?string => ProspectListFields::usPhoneDigits($row->phone));
+        // A number in an area code without registry access cannot be checked against the Federal DNC, so it is left out.
+        $outsideByRow = $phonesByRow->map(static fn (?string $phone): bool => $phone !== null && is_array($areaCodes)
+            && ! isset($areaCodes[substr($phone, 0, 3)]));
+        $phones = $phonesByRow->reject(static fn (?string $phone, int $index): bool => $phone === null || $outsideByRow[$index])
+            ->uniqueStrict()->values()->all();
+        $decisions = $phones === [] ? [] : $this->decisions($phones, $areaCodes !== null);
+
+        $screened = static fn (?string $phone, int $index): bool => $phone !== null && ! $outsideByRow[$index];
+        $eligible = $rows->filter(static fn (object $row, int $index): bool => $screened($phonesByRow[$index], $index)
+            && $decisions[$phonesByRow[$index]]['clean']);
+        $invalid = $phonesByRow->filter(static fn (?string $phone): bool => $phone === null)->count();
+        $outside = $outsideByRow->filter()->count();
+
+        $result = ['rows' => $eligible, 'matched' => $rows->count() - $eligible->count() - $invalid - $outside, 'invalid_phone' => $invalid];
+        if ($areaCodes !== null) {
+            $result['federal_dnc'] = $phonesByRow->filter(static fn (?string $phone, int $index): bool => $screened($phone, $index)
+                && $decisions[$phone]['federal_dnc'])->count();
+            $result['outside_area_codes'] = $outside;
+        }
+
+        return $result;
+    }
+
+    /** @return array<string, true>|true|null null while Federal DNC screening is off, true for every area code */
+    private static function federalDncAreaCodes(): array|true|null
+    {
+        $setting = strtolower(trim((string) config('prospect-list-builder.tcpa_scrub.federal_dnc_area_codes', '')));
+        if ($setting === '') {
+            return null;
+        }
+        if ($setting === 'all') {
+            return true;
+        }
+
+        $areaCodes = array_map(trim(...), explode(',', $setting));
+        foreach ($areaCodes as $areaCode) {
+            if (preg_match('/\A[2-9][0-9]{2}\z/', $areaCode) !== 1) {
+                throw new TcpaScrubUnavailable('The Federal DNC area code setting is invalid.');
+            }
+        }
+
+        return array_fill_keys($areaCodes, true);
+    }
+
+    /** @param list<string> $phones @return array<string, array{clean: bool, federal_dnc: bool}> */
+    private function decisions(array $phones, bool $federalDnc): array
     {
         $username = config('prospect-list-builder.tcpa_scrub.username');
         $password = config('prospect-list-builder.tcpa_scrub.password');
@@ -53,7 +107,7 @@ final class TcpaLitigatorScrubber
             $response = $this->http->asForm()->acceptJson()->withBasicAuth($username, $password)
                 ->withoutRedirecting()->connectTimeout(3)->timeout(25)->post(self::ENDPOINT, [
                     'phones' => json_encode($phones, JSON_THROW_ON_ERROR),
-                    'type' => 'tcpa',
+                    'type' => $federalDnc ? json_encode(['tcpa', 'dnc_fed'], JSON_THROW_ON_ERROR) : 'tcpa',
                     'small_list' => 'true',
                     'sub_user' => 'list-builder',
                 ]);
@@ -80,7 +134,11 @@ final class TcpaLitigatorScrubber
             if ($isClean && in_array($result['is_bad_number'] ?? false, [1, '1', true, 'true'], true)) {
                 throw new TcpaScrubUnavailable('The TCPA scrub provider returned conflicting decisions.');
             }
-            $decisions[$phone] = $isClean;
+            $lists = $result['status_array'] ?? [];
+            $decisions[$phone] = [
+                'clean' => $isClean,
+                'federal_dnc' => ! $isClean && is_array($lists) && in_array('federal_dnc', $lists, true),
+            ];
         }
         if (count($decisions) !== count($expected)) {
             throw new TcpaScrubUnavailable('The TCPA scrub provider did not verify every number.');
