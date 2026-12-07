@@ -64,8 +64,19 @@ class GenerateNSFCommissionReport extends Command
         ],
     ];
 
-    // Rate = $4.00 regardless of tier
-    private const FLAT_RATE_AGENTS = ['Anthony Clark', 'Lucas Wright'];
+    // Rate = $4.00 regardless of tier. Bill Mendoza is an NSF coordinator with a fixed $4.00 rate
+    // (his manager rejected the November 2026 payroll report priced on the tier grid).
+    private const FLAT_RATE_AGENTS = ['Anthony Clark', 'Lucas Wright', 'Bill Mendoza'];
+
+    /**
+     * One-month rate corrections from the NSF manager's payroll review, keyed by period start.
+     * They apply to that month only and win over the flat rate and the tier grid. The grid rule
+     * (actions / assignments) stays as it is: these agents' ratios were 58.6% and 48.5%, and other
+     * agents at similar ratios were approved on the grid, so this is a per-person correction.
+     */
+    private const PERIOD_RATE_OVERRIDES = [
+        '2026-11-01' => ['June Brock' => 4.00, 'Tyler West' => 3.00],
+    ];
 
     // Keep monthly NSF/commission snapshots for current month + previous 5 months.
     private const SNAPSHOT_RETENTION_MONTHS = 6;
@@ -176,7 +187,7 @@ class GenerateNSFCommissionReport extends Command
             $dataAgents = array_values(array_unique(array_filter(
                 array_map(fn (array $r): string => trim((string) ($r['AGENT'] ?? '')), $dataRows)
             )));
-            $pricedRows = $this->buildCommissionRows($dataRows, array_values(array_unique(array_merge($agents, $dataAgents))), $sql);
+            $pricedRows = $this->buildCommissionRows($dataRows, array_values(array_unique(array_merge($agents, $dataAgents))), $sql, $startDate);
 
             $rosterKeys = array_map(
                 fn ($n) => strtolower((string) preg_replace('/\s+/', ' ', trim((string) $n))),
@@ -322,7 +333,7 @@ class GenerateNSFCommissionReport extends Command
      *   Rate        = tier lookup (or flat $4 for special agents)
      *   Commission  = Rate * Valid
      */
-    private function buildCommissionRows(array $dataRows, array $agents, DBConnector $sqlConn): array
+    private function buildCommissionRows(array $dataRows, array $agents, DBConnector $sqlConn, ?string $periodStart = null): array
     {
         $rateTable = [
             1 => [1 => 1.50, 2 => 1.75, 3 => 2.00],
@@ -400,7 +411,13 @@ class GenerateNSFCommissionReport extends Command
                 $nameKey,
                 self::FLAT_RATE_AGENTS
             );
-            if (in_array($agentKey, $flatRateKeys, true)) {
+            $periodRates = [];
+            foreach (self::PERIOD_RATE_OVERRIDES[(string) $periodStart] ?? [] as $name => $periodRate) {
+                $periodRates[$nameKey((string) $name)] = (float) $periodRate;
+            }
+            if (isset($periodRates[$agentKey])) {
+                $rate = $periodRates[$agentKey];
+            } elseif (in_array($agentKey, $flatRateKeys, true)) {
                 $rate = 4.00;
             } else {
                 $rate = ($actionsTier > 0 && $clearedTier > 0)

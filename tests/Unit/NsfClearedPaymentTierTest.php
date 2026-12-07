@@ -11,7 +11,7 @@ use ReflectionMethod;
 
 final class NsfClearedPaymentTierTest extends TestCase
 {
-    private function summary(int $assignments, int $actions, int $clears, string $agent = 'Synthetic Agent'): array
+    private function summary(int $assignments, int $actions, int $clears, string $agent = 'Synthetic Agent', ?string $period = null): array
     {
         $data = [];
         for ($i = 0; $i < $assignments; $i++) {
@@ -25,7 +25,7 @@ final class NsfClearedPaymentTierTest extends TestCase
             ];
         }
         $method = new ReflectionMethod(GenerateNSFCommissionReport::class, 'buildCommissionRows');
-        return $method->invoke(new GenerateNSFCommissionReport, $data, [$agent], new RecordingSqlServerConnector)[0];
+        return $method->invoke(new GenerateNSFCommissionReport, $data, [$agent], new RecordingSqlServerConnector, $period)[0];
     }
 
     public function test_50_51_100_101_clear_boundaries_do_not_use_the_150_actions(): void
@@ -62,12 +62,50 @@ final class NsfClearedPaymentTierTest extends TestCase
 
     public function test_flat_rate_agents_override_both_ratio_and_payment_band(): void
     {
-        foreach ([' ANTHONY  CLARK ', "lucas\tWright"] as $agent) {
+        foreach ([' ANTHONY  CLARK ', "lucas\tWright", 'bill  MENDOZA'] as $agent) {
             $row = $this->summary(100, 1, 1, $agent);
             $this->assertSame(0, $row['actions_tier']);
             $this->assertSame(1, $row['cleared_tier']);
             $this->assertSame(4.0, $row['rate']);
             $this->assertSame(4.0, $row['commission']);
         }
+    }
+
+    public function test_coordinator_is_paid_the_flat_rate_instead_of_the_grid(): void
+    {
+        // November 2026 shape: 30 assignments, 15 actions (50%), 10 clears. The grid would pay
+        // $1.75 per clear; as a coordinator Bill Mendoza is fixed at $4.00.
+        $row = $this->summary(30, 15, 10, 'Bill Mendoza');
+        $this->assertSame(2, $row['actions_tier']);
+        $this->assertSame(1, $row['cleared_tier']);
+        $this->assertSame(4.0, $row['rate']);
+        $this->assertSame(40.0, $row['commission']);
+
+        // Anyone not on the flat list still prices on the grid.
+        $this->assertSame(1.75, $this->summary(30, 15, 10, 'Synthetic Agent')['rate']);
+    }
+
+    public function test_manager_corrected_rates_apply_to_november_2026_only(): void
+    {
+        // November 2026 counts. The grid gives 58.6% -> $3.75 and 48.5% -> $2.75; the NSF manager
+        // corrected them to $4.00 and $3.00 in payroll review.
+        $june = $this->summary(249, 146, 119, 'June  BROCK', '2026-11-01');
+        $this->assertSame(4.0, $june['rate']);
+        $this->assertSame(476.0, $june['commission']);
+        $this->assertSame(2, $june['actions_tier']);
+        $this->assertSame(3, $june['cleared_tier']);
+
+        $tyler = $this->summary(167, 81, 70, 'Tyler West', '2026-11-01');
+        $this->assertSame(3.0, $tyler['rate']);
+        $this->assertSame(210.0, $tyler['commission']);
+
+        // Other months, and runs without a period, keep the grid.
+        $this->assertSame(3.75, $this->summary(249, 146, 119, 'June Brock', '2026-12-01')['rate']);
+        $this->assertSame(2.75, $this->summary(167, 81, 70, 'Tyler West')['rate']);
+
+        // Agents at similar ratios in November stay on the grid (approved by their manager).
+        $this->assertSame(2.75, $this->summary(191, 111, 83, 'Gabriel Yol', '2026-11-01')['rate']);
+        // The flat coordinator rate is unaffected.
+        $this->assertSame(4.0, $this->summary(30, 15, 10, 'Bill Mendoza', '2026-11-01')['rate']);
     }
 }
