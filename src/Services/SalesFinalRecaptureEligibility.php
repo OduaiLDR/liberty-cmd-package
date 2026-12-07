@@ -99,7 +99,7 @@ final class SalesFinalRecaptureEligibility
         if (count($enrollment) !== 1) $reasons[] = count($enrollment) ? 'ambiguous_enrollment' : 'missing_enrollment';
         if ($first === null) $reasons[] = 'missing_or_invalid_first_cleared_date';
         $currentIdentityUnverified = $agent === '' || $employeePk === null;
-        $cutoff = $first === null ? null : self::plusThreeMonths($first);
+        $cutoff = $first === null ? null : self::eligibilityCutoff($first);
         $due = $cutoff !== null && substr($cutoff, 0, 7) === substr($period, 0, 7);
         $cancellations = [];
         if (count($enrollment) === 1) {
@@ -182,10 +182,13 @@ final class SalesFinalRecaptureEligibility
         $short = substr($value, 0, 10); $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $short);
         return $date !== false && $date->format('Y-m-d') === $short ? $short : null;
     }
-    private static function plusThreeMonths(string $date): string
+    private static function eligibilityCutoff(string $date): string
     {
         $target = (new \DateTimeImmutable(substr($date, 0, 7) . '-01'))->modify('+3 months');
-        return $target->format('Y-m-') . str_pad((string) min((int) substr($date, 8), (int) $target->format('t')), 2, '0', STR_PAD_LEFT);
+        // November earnings are paid in December, when the three-day extension began.
+        $extension = $target->format('Y-m') >= '2026-11' ? 3 : 0;
+        $cutoffDay = min((int) substr($date, 8) + $extension, (int) $target->format('t'));
+        return $target->format('Y-m-') . str_pad((string) $cutoffDay, 2, '0', STR_PAD_LEFT);
     }
     private static function digest(mixed $value): string { return hash('sha256', json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
 }

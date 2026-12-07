@@ -117,6 +117,18 @@ final class SalesFinalRecaptureEligibilityTest extends TestCase
         $row = $this->row($state, '2026-11-01'); $this->assertSame('2026-11-30', $row['cutoffDate']);
         $row = $this->row($state); $this->assertFalse($row['eligibleForTakeback']); $this->assertContains('not_due', $row['reasonCodes']);
     }
+    public function test_december_payroll_counts_the_third_payment_through_the_buffer(): void
+    {
+        $state = $this->fixture();
+        $state->enrollments[0]['First_Payment_Cleared_Date'] = '2026-08-15';
+        $state->payments['ldr'] = [$this->payment('2026-08-15'), $this->payment('2026-09-15'), $this->payment('2026-11-18')];
+        $row = $this->row($state, '2026-11-01');
+        $this->assertSame('2026-11-18', $row['cutoffDate']);
+        $this->assertSame(3, $row['clearedPaymentCount']);
+        $this->assertFalse($row['eligibleForTakeback']);
+        $state->contacts['ldr'][0]['DROPPED_DATE'] = '2026-11-18';
+        $this->assertTrue($this->row($state, '2026-11-01')['eligibleForTakeback']);
+    }
     public function test_optional_cohort_uses_bounded_first_cleared_month_and_produces_integrity_proof(): void
     {
         $state = $this->fixture(); $response = $state->service->inspect('2026-10-01');
