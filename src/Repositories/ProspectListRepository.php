@@ -11,8 +11,10 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use SplTempFileObject;
+use Throwable;
 
 class ProspectListRepository extends SqlSrvRepository
 {
@@ -26,6 +28,9 @@ class ProspectListRepository extends SqlSrvRepository
 
     /** A TU file can be imported a few days after its own date, so its people are looked for from a few days earlier. */
     private const NET_NEW_WINDOW_DAYS = 3;
+
+    /** Seconds to wait before each new try of an export read that timed out; after the last, the error stands. */
+    private const TIMEOUT_RETRY_PAUSES = [30, 90];
 
     /**
      * Same match as the debt lookup (SmsCurrentDebtSql): TU rows at the person's address and zip (TU rows from before
@@ -146,6 +151,51 @@ SQL;
         return $remaining > 0;
     }
 
+    /**
+     * Runs an export read again when SQL Server stops waiting for it. The TU pipeline writes whole TU batches at once,
+     * and a read queued behind that can pass its time limit although the same read takes seconds a minute later
+     * (Dec 8, 2026: the TU lookup timed out twice while the pipeline was publishing and submitting, which stopped a 100k
+     * file after 56 minutes and a 40k file after 20, with their screening credits spent). Any other error is not retried.
+     *
+     * @template TResult
+     * @param callable(): TResult $read
+     * @return TResult
+     */
+    protected function retryTimedOut(callable $read): mixed
+    {
+        foreach (self::TIMEOUT_RETRY_PAUSES as $attempt => $seconds) {
+            try {
+                return $read();
+            } catch (Throwable $error) {
+                if (! self::timedOut($error)) {
+                    throw $error;
+                }
+                Log::warning('Prospect list read timed out; reading again.', ['attempt' => $attempt + 1, 'pause_seconds' => $seconds]);
+                $this->pauseBeforeRetry($seconds);
+            }
+        }
+
+        return $read();
+    }
+
+    /** The wait before a read is tried again; tests replace it. */
+    protected function pauseBeforeRetry(int $seconds): void
+    {
+        sleep($seconds);
+    }
+
+    private static function timedOut(Throwable $error): bool
+    {
+        for ($current = $error; $current !== null; $current = $current->getPrevious()) {
+            $message = $current->getMessage();
+            if (str_contains($message, 'HYT00') || str_contains($message, 'Query timeout expired')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** The date of the newest TU file (Y-m-d): the newest Creation_Date among the last TU rows written. */
     public function latestTuFileDate(): ?string
     {
@@ -183,7 +233,7 @@ SQL;
         }
         $database = $this->connection();
         $rows = $database->getDriverName() === 'sqlsrv'
-            ? $database->select(self::TU_HISTORY_SQL, [json_encode(array_values(array_unique($prospectIds)), JSON_THROW_ON_ERROR)])
+            ? $this->retryTimedOut(fn (): array => $database->select(self::TU_HISTORY_SQL, [json_encode(array_values(array_unique($prospectIds)), JSON_THROW_ON_ERROR)]))
             : $this->matchTuHistory($prospectIds);
         $history = [];
         foreach ($rows as $row) {
@@ -511,9 +561,9 @@ SQL;
         if ($database->getDriverName() === 'sqlsrv' && isset($filters['date_from'])) {
             // A small TOP can select a PK scan through older rows before reaching a recent date range.
             $sql = $query->toSql()." OPTION (USE HINT('DISABLE_OPTIMIZER_ROWGOAL'))";
-            $rows = new Collection($database->select($sql, $query->getBindings()));
+            $rows = new Collection($this->retryTimedOut(fn (): array => $database->select($sql, $query->getBindings())));
         } else {
-            $rows = $query->get();
+            $rows = $this->retryTimedOut(fn (): Collection => $query->get());
         }
 
         if (in_array('external_system_id', $columns, true)) {

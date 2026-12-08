@@ -1600,3 +1600,68 @@ test('a number that already belongs to a contact of any company is left out befo
         Mockery::close();
     }
 });
+
+test('an export read that times out is read again after a pause, and any other error is not', function (): void {
+    $logger = Mockery::spy(\Psr\Log\LoggerInterface::class);
+    Log::swap($logger);
+    $prospects = new class($this->connection) extends ProspectListRepository {
+        /** @var list<int> */
+        public array $pauses = [];
+
+        public function __construct(private SQLiteConnection $database) {}
+
+        protected function connection(): ConnectionInterface
+        {
+            return $this->database;
+        }
+
+        protected function pauseBeforeRetry(int $seconds): void
+        {
+            $this->pauses[] = $seconds;
+        }
+
+        public function read(callable $read): mixed
+        {
+            return $this->retryTimedOut($read);
+        }
+    };
+    // As the driver reports it (Dec 8, 2026), once on its own and once wrapped by another error.
+    $timeouts = [
+        static fn (): Throwable => new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired'),
+        static fn (): Throwable => new RuntimeException('The read failed.', 0, new PDOException('SQLSTATE[HYT00]: Query timeout expired')),
+    ];
+
+    try {
+        foreach ($timeouts as $timeout) {
+            $calls = 0;
+            expect($prospects->read(function () use (&$calls, $timeout): string {
+                if (++$calls === 1) {
+                    throw $timeout();
+                }
+
+                return 'rows';
+            }))->toBe('rows')->and($calls)->toBe(2);
+        }
+        expect($prospects->pauses)->toBe([30, 30]);
+
+        $calls = 0;
+        $otherError = function () use (&$calls): never {
+            $calls++;
+            throw new RuntimeException('Invalid column name.');
+        };
+        expect(fn () => $prospects->read($otherError))->toThrow(RuntimeException::class, 'Invalid column name.');
+        expect($calls)->toBe(1)->and($prospects->pauses)->toBe([30, 30]);
+
+        $calls = 0;
+        $alwaysTimesOut = function () use (&$calls, $timeouts): never {
+            $calls++;
+            throw $timeouts[0]();
+        };
+        expect(fn () => $prospects->read($alwaysTimesOut))->toThrow(PDOException::class, 'Query timeout expired');
+        expect($calls)->toBe(3)->and($prospects->pauses)->toBe([30, 30, 30, 90]);
+        $logger->shouldHaveReceived('warning')->times(4);
+    } finally {
+        Facade::clearResolvedInstance('log');
+        Mockery::close();
+    }
+});
