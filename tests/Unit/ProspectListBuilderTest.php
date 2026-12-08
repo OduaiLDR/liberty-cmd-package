@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Cmd\Reports\Repositories\ProspectListRepository;
 use Cmd\Reports\Repositories\ProspectListExportFiles;
+use Cmd\Reports\Repositories\ProspectListExports;
 use Cmd\Reports\Http\Controllers\ProspectListController;
 use Cmd\Reports\Http\Middleware\ProspectListServiceAuth;
 use Cmd\Reports\Http\Requests\ProspectListRequest;
@@ -51,6 +52,8 @@ beforeEach(function (): void {
     $migration = require __DIR__.'/../../database/prospect-list-migrations/2026_11_25_104441_create_prospect_list_export_files_table.php';
     \Illuminate\Support\Facades\Schema::swap($this->connection->getSchemaBuilder());
     $migration->up();
+    (require __DIR__.'/../../database/prospect-list-migrations/2026_12_07_000001_create_prospect_list_exports_table.php')->up();
+    $this->connection->statement('CREATE TABLE TblPhoneNumbers (Phone TEXT)');
 
     $this->connection->statement('CREATE TABLE TblProspects (
         PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, Zip TEXT, Phone TEXT, Email TEXT, State TEXT, Creation_Date TEXT,
@@ -423,19 +426,19 @@ test('export results reconcile with the headers and populated values actually wr
         $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
         $cache->put($key, ['status' => 'pending']);
         $filters = ['fields' => ['full_name' => ['operator' => 'equals', 'value' => 'Taylor Example']]];
-        $columns = ['state', 'source', 'email', 'campaign_id', 'tu_blto02_v001name', 'debt', 'external_system_id', 'personal_loan_amount'];
+        $columns = ['state', 'source', 'email', 'campaign_id', 'tu_blto02_v001name', 'debt', 'mobile_number', 'personal_loan_amount'];
         $date = Carbon::parse('2026-11-24');
         $plannedRows = $this->prospects->count($filters, $date);
         $preview = (new ProspectExportInspector())->preview($this->prospects->preview($filters, $columns, $date, 2), $columns, 7, ['operator' => 'all'], $plannedRows);
         expect($plannedRows)->toBe(5)
-            ->and($preview['examples'][0]['values'])->toBe(['CA', 'mailers', 'taylor@example.test', '', "'=1+1", '20000', '001234567890', '17000'])
+            ->and($preview['examples'][0]['values'])->toBe(['CA', 'mailers', 'taylor@example.test', '', "'=1+1", '20000', '(555) 123-4567', '17000'])
             ->and($this->connection->table('prospect_list_export_files')->count())->toBe(0);
 
         $job = new BuildProspectList($key, 'lendingtower', 'actor', 'export', $filters, $columns, '2026-11-24', 5, rowsPerFile: $rowsPerFile);
         $job->handle($this->prospects);
 
         $run = $cache->get($key);
-        $headers = ['State', 'source', 'Email', 'campaign_id', 'BLTO02 V001 Name (BC102S)', 'Debt', 'external_system_id', 'personal_loan_amount'];
+        $headers = ['State', 'source', 'Email', 'campaign_id', 'BLTO02 V001 Name (BC102S)', 'Debt', 'mobile_number', 'personal_loan_amount'];
         $rows = [];
         $campaignIds = [];
         foreach ($partSizes as $index => $size) {
@@ -455,7 +458,7 @@ test('export results reconcile with the headers and populated values actually wr
             ->and(array_values($membership))->toBe(array_chunk([1, 5, 6, 7, 8], $rowsPerFile ?? 5))
             ->and($rows[0][4])->toBe("'=1+1")
             ->and(array_column($rows, 1))->toBe(array_fill(0, 5, 'mailers'))
-            ->and(array_column($rows, 6))->toBe(['001234567890', '', '', '1234567890', ''])
+            ->and(array_column($rows, 6))->toBe(array_fill(0, 5, '(555) 123-4567'))
             ->and(array_column($rows, 7))->toBe(['17000', '17000', '17000', '', '17000'])
             ->and($this->connection->table('TblProspects')->where('PK', 1)->value('Latest_Export_Date'))->toBeNull()
             ->and($run['count'])->toBe(count($rows))
@@ -469,11 +472,12 @@ test('export results reconcile with the headers and populated values actually wr
                     ['id' => 'campaign_id', 'label' => 'campaign_id', 'present' => 5],
                     ['id' => 'tu_blto02_v001name', 'label' => 'BLTO02 V001 Name (BC102S)', 'present' => 4],
                     ['id' => 'debt', 'label' => 'Debt', 'present' => 5],
-                    ['id' => 'external_system_id', 'label' => 'external_system_id', 'present' => 2],
+                    ['id' => 'mobile_number', 'label' => 'mobile_number', 'present' => 5],
                     ['id' => 'personal_loan_amount', 'label' => 'personal_loan_amount', 'present' => 4],
                 ],
                 'states' => ['CA' => 4, 'Blank' => 1],
-                'missing_mailer_id' => 3,
+                'existing_contacts' => 0,
+                'invalid_mobile' => 0,
                 // No TU row has an address or a date here, so no one is net new and there is no data age.
                 'report' => [
                     'newest_tu_file' => null, 'net_new' => 0, 'non_net_new' => 5, 'no_tu_history' => 5,
@@ -676,7 +680,7 @@ test('campaign exports match the vendor layout and keep one campaign ID per down
         $request->headers->set('X-Prospect-Actor', 'actor');
         $controller = new ProspectListController();
         foreach ([1 => $firstId, 2 => $secondId] as $part => $campaignId) {
-            $response = ['url' => 'attachment; filename="'.$campaignId.'.csv"'];
+            $response = ['url' => 'attachment; filename="CampaignLeads-'.$campaignId.'.csv"'];
             expect($controller->download($request, $id, (string) $part)->getData(true))->toBe($response)
                 ->and($controller->download($request, $id, (string) $part)->getData(true))->toBe($response);
         }
@@ -935,8 +939,11 @@ test('count progress advances only after the corresponding work and keeps failed
 test('workbook fields share the exported column definitions and their raw identifiers stay allowlisted', function (): void {
     $catalog = array_column(ProspectListFields::catalog()['columns'], null, 'id');
 
-    expect($catalog)->toHaveCount(215)
+    expect($catalog)->toHaveCount(218)
         ->and($catalog['source']['csv_header'])->toBe('source')
+        ->and($catalog['first_name']['csv_header'])->toBe('first_name')
+        ->and($catalog['full_name']['csv_header'])->toBe('Full Name')
+        ->and($catalog['mobile_number']['export_only'])->toBeTrue()
         ->and($catalog['personal_loan_amount']['type'])->toBe('number')
         ->and($catalog['campaign_id']['export_only'])->toBeTrue()
         ->and($catalog['score']['description'])->toBe('VantageScore 4.0')
@@ -1365,6 +1372,231 @@ test('net new people from the newest TU file go first, dropped rows are replaced
             Facade::clearResolvedInstance($accessor);
         }
         Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+});
+
+test('the page default columns make a file ready to send: all quoted, an External ID and a usable mobile number on every row', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true]);
+    $this->connection->table('TblProspects')->where('PK', 1)->update([
+        'Phone' => '+1 (202) 555-0101', 'Address' => '10 Example Lane', 'Zip' => '90210-1234',
+    ]);
+    // Person 5 has no mailing: left out for the missing External ID. Person 8 has one but no usable number.
+    $this->connection->table('TblProspects')->where('PK', 5)->update(['Latest_Export_Date' => null]);
+    $this->connection->table('TblProspects')->where('PK', 7)->update([
+        'Client' => 'Morgan Example', 'Phone' => '202.555.0107', 'Current_Debt_Source_PK' => 702,
+    ]);
+    $this->connection->table('TblProspects')->where('PK', 8)->update(['Address' => '20 Example Lane', 'Zip' => '90210', 'Phone' => 'not a phone']);
+    $this->connection->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
+    $this->connection->statement('CREATE TABLE TblMarketing (Drop_Name TEXT, Send_Date TEXT)');
+    $this->connection->table('TblMarketing')->insert(['Drop_Name' => 'Fall drop', 'Send_Date' => '2026-10-20 00:00:00.000']);
+    $this->connection->table('TblMailers')->insert([
+        ['PK' => 701, 'Client' => 'Taylor Example', 'Address' => '10 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => '000042', 'Drop_Name' => 'Fall drop'],
+        ['PK' => 702, 'Client' => 'Morgan Example', 'Address' => '1 Former Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'Linked702', 'Drop_Name' => 'Fall drop'],
+        ['PK' => 703, 'Client' => 'Taylor Example', 'Address' => '20 Example Lane', 'SMS_Zip5' => '90210', 'External_ID' => 'MailerA', 'Drop_Name' => 'Fall drop'],
+    ]);
+
+    $id = '33333333-3333-4333-8333-333333333333';
+    $key = ProspectListRuns::key('lendingtower', 'actor', $id);
+    $store = new CacheRepository(new ArrayStore());
+    $store->put($key, ['id' => $id, 'kind' => 'export', 'status' => 'pending', 'columns' => ProspectListFields::DEFAULT_COLUMNS]);
+    $cache = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+    $cache->shouldReceive('store')->with('prospect-lists')->andReturn($store);
+    Cache::swap($cache);
+    $raw = null;
+    $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+    $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+        ->andReturnUsing(function (string $path, $stream) use (&$raw): bool {
+            $raw = stream_get_contents($stream);
+
+            return true;
+        });
+    $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->andReturn(true);
+    $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+    $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+    Storage::swap($storage);
+    $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+    $logger->shouldReceive('info')->with('Prospect list exported.', Mockery::any())->once();
+    Log::swap($logger);
+
+    try {
+        expect(ProspectListFields::catalog())->toMatchArray([
+            'default_columns' => ProspectListFields::DEFAULT_COLUMNS,
+            'export_history' => true,
+        ]);
+
+        $job = new BuildProspectList($key, 'lendingtower', 'actor', $id, ['months_since_pull' => 1], ProspectListFields::DEFAULT_COLUMNS, '2026-11-24', 4);
+        $job->handle($this->prospects);
+
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        $summary = $store->get($key)['export_summary'];
+        expect($raw)->toBe('"campaign_id","first_name","last_name","country_code","state_code","mobile_number","external_system_id","source","personal_loan_amount"'."\r\n"
+                .'"'.$campaignId.'","Taylor","Example","US","CA","(202) 555-0101","000042","mailers","17000"'."\r\n"
+                .'"'.$campaignId.'","Morgan","Example","US","CA","(202) 555-0107","Linked702","mailers",""'."\r\n")
+            ->and($summary['no_mailer_id'])->toBe(1)
+            ->and($summary['invalid_mobile'])->toBe(1)
+            ->and($summary['missing_mailer_id'])->toBe(0)
+            // Only the people in the file are marked as exported.
+            ->and($this->connection->table('TblProspects')->whereNotNull('Latest_Export_Date')->orderBy('PK')->pluck('PK')->map(static fn (mixed $pk): int => (int) $pk)->all())->toBe([1, 7]);
+    } finally {
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Mockery::close();
+    }
+});
+
+test('one file is made at a time, its company sees it running, and every finished file stays listed and downloadable', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => false]);
+    $tenant = 'lendingtower';
+    $id = '44444444-4444-4444-8444-444444444444';
+    $key = ProspectListRuns::key($tenant, 'actor-one', $id);
+    $store = new CacheRepository(new ArrayStore());
+    $store->put($key, ['id' => $id, 'kind' => 'export', 'status' => 'pending', 'columns' => ['full_name']]);
+    $cache = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+    $cache->shouldReceive('store')->with('prospect-lists')->andReturn($store);
+    Cache::swap($cache);
+    $stored = [];
+    $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+    $disk->shouldReceive('put')->andReturnUsing(function (string $path, $stream) use (&$stored): bool {
+        $stored[$path] = stream_get_contents($stream);
+
+        return true;
+    });
+    $disk->shouldReceive('exists')->andReturnUsing(function (string $path) use (&$stored): bool {
+        return isset($stored[$path]);
+    });
+    $disk->shouldReceive('temporaryUrl')->andReturnUsing(static fn ($path, $expires, $options) => $options['ResponseContentDisposition']);
+    $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+    $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+    Storage::swap($storage);
+    $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+    $logger->shouldReceive('info')->with('Prospect list exported.', Mockery::any())->once();
+    $logger->shouldReceive('info')->with('Prospect campaign download requested.', Mockery::on(
+        static fn (array $context): bool => $context['export_key'] === $key && $context['actor'] === 'actor-two',
+    ))->once();
+    Log::swap($logger);
+    $responses = Mockery::mock(ResponseFactory::class);
+    $responses->shouldReceive('json')->andReturnUsing(static fn (array $data, int $status = 200) => new JsonResponse($data, $status));
+    Container::getInstance()->instance(ResponseFactory::class, $responses);
+    $request = static function (string $tenantId, string $actor): Request {
+        $request = Request::create('/');
+        $request->headers->set('X-Prospect-Tenant', $tenantId);
+        $request->headers->set('X-Prospect-Actor', $actor);
+
+        return $request;
+    };
+    $controller = new ProspectListController();
+
+    try {
+        expect(ProspectListExports::start($key, $id, $tenant, 'actor-one', ['debt_min' => 10000], ['full_name'], 5, null))->toBeTrue()
+            // Anyone else, from any company, waits for it.
+            ->and(ProspectListExports::start('prospect-list:other', '55555555-5555-4555-8555-555555555555', 'othertenant', 'actor-three', [], ['phone'], 5, null))->toBeFalse();
+
+        $count = $controller->count(ProspectListRequest::create('/', 'POST', []));
+        $active = $controller->active($request($tenant, 'actor-two'))->getData(true)['active'];
+        expect($count->getStatusCode())->toBe(409)
+            ->and($count->getData(true)['reason'])->toBe('export_running')
+            ->and($active['run_id'])->toBe($id)
+            ->and($active['actor'])->toBe('actor-one')
+            ->and($active['status'])->toBe('running')
+            ->and($active['filters'])->toBe(['debt_min' => 10000])
+            ->and($active['row_limit'])->toBe(5)
+            ->and($controller->active($request('othertenant', 'actor-three'))->getData(true)['active'])->toBe(['other_tenant' => true, 'status' => 'running']);
+
+        $job = new BuildProspectList($key, $tenant, 'actor-one', $id, [], ['full_name'], '2026-11-24', 5);
+        $job->handle($this->prospects);
+
+        $history = $controller->history($request($tenant, 'actor-two'))->getData(true);
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        $entry = $history['data'][0];
+        expect($controller->active($request($tenant, 'actor-two'))->getData(true)['active'])->toBeNull()
+            ->and($history['total'])->toBe(1)
+            ->and($entry['status'])->toBe('completed')
+            ->and($entry['row_count'])->toBe(5)
+            ->and($entry['rows_written'])->toBe(5)
+            ->and($entry['files'])->toBe([['part' => 1, 'campaign_id' => $campaignId, 'rows' => 5]])
+            ->and($entry['summary'])->not->toHaveKey('fields')
+            ->and($entry['summary']['report']['non_net_new'])->toBe(5)
+            ->and($entry['finished_at'])->toMatch('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/')
+            ->and($controller->history($request('othertenant', 'actor-three'))->getData(true)['total'])->toBe(0)
+            // Someone else in the same company downloads it again, under its campaign file name.
+            ->and($controller->historyDownload($request($tenant, 'actor-two'), (string) $entry['id'])->getData(true))
+            ->toBe(['url' => 'attachment; filename="CampaignLeads-'.$campaignId.'.csv"']);
+        expect(fn () => $controller->historyDownload($request('othertenant', 'actor-three'), (string) $entry['id']))->toThrow(HttpException::class);
+
+        // A failed file frees the page and stays listed as failed.
+        $failedKey = ProspectListRuns::key($tenant, 'actor-one', '66666666-6666-4666-8666-666666666666');
+        expect(ProspectListExports::start($failedKey, '66666666-6666-4666-8666-666666666666', $tenant, 'actor-one', [], ['phone'], 5, null))->toBeTrue();
+        (new BuildProspectList($failedKey, $tenant, 'actor-one', '66666666-6666-4666-8666-666666666666', [], ['phone'], '2026-11-24', 5))
+            ->failed(new TcpaScrubUnavailable('vendor down'));
+        expect(ProspectListExports::active())->toBeNull()
+            ->and($controller->history($request($tenant, 'actor-one'))->getData(true)['data'][0])->toMatchArray([
+                'status' => 'failed', 'failure_reason' => 'tcpa_scrub', 'files' => [],
+            ]);
+
+        // One whose worker stopped without a word stops holding the page after half an hour.
+        $staleKey = ProspectListRuns::key($tenant, 'actor-one', '77777777-7777-4777-8777-777777777777');
+        Carbon::setTestNow(Carbon::parse('2026-12-07 10:00:00', 'UTC'));
+        expect(ProspectListExports::start($staleKey, '77777777-7777-4777-8777-777777777777', $tenant, 'actor-one', [], ['phone'], 5, null))->toBeTrue();
+        Carbon::setTestNow(Carbon::parse('2026-12-07 10:29:00', 'UTC'));
+        expect(ProspectListExports::active())->not->toBeNull();
+        Carbon::setTestNow(Carbon::parse('2026-12-07 10:31:00', 'UTC'));
+        expect(ProspectListExports::active())->toBeNull()
+            ->and(ProspectListExports::find($tenant, 3)->failure_reason)->toBe('stopped');
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Mockery::close();
+    }
+});
+
+test('a number that already belongs to a contact of any company is left out before screening, in either stored form', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => false]);
+    $this->connection->table('TblProspects')->where('PK', 1)->update(['Phone' => '2025550101']);
+    $this->connection->table('TblProspects')->where('PK', 7)->update(['Phone' => '2025550107']);
+    // Person 7's number is stored with its leading 1; persons 5, 6 and 8 share the other number.
+    $this->connection->table('TblPhoneNumbers')->insert([['Phone' => '12025550107'], ['Phone' => '5551234567']]);
+
+    $key = ProspectListRuns::key('lendingtower', 'actor', 'contacts');
+    $store = new CacheRepository(new ArrayStore());
+    $store->put($key, ['status' => 'pending']);
+    $cache = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+    $cache->shouldReceive('store')->with('prospect-lists')->andReturn($store);
+    Cache::swap($cache);
+    $raw = null;
+    $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+    $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+        ->andReturnUsing(function (string $path, $stream) use (&$raw): bool {
+            $raw = stream_get_contents($stream);
+
+            return true;
+        });
+    $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->andReturn(true);
+    $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+    $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+    Storage::swap($storage);
+    $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+    $logger->shouldReceive('info')->once()->with('Prospect list exported.', Mockery::on(
+        static fn (array $context): bool => $context['existing_contacts'] === 4 && ! str_contains(json_encode($context, JSON_THROW_ON_ERROR), '2025550'),
+    ));
+    Log::swap($logger);
+
+    try {
+        expect($this->prospects->existingContactPhones(['2025550107', '2025550101', '5551234567']))
+            ->toBe(['2025550107' => true, '5551234567' => true]);
+
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'contacts', [], ['full_name', 'phone'], '2026-11-24', 5))->handle($this->prospects);
+
+        expect($raw)->toBe('"Full Name","Phone"'."\r\n".'"Taylor Example","2025550101"'."\r\n")
+            ->and($store->get($key)['count'])->toBe(1)
+            ->and($store->get($key)['export_summary']['existing_contacts'])->toBe(4);
+    } finally {
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
         Mockery::close();
     }
 });

@@ -7,6 +7,7 @@ namespace Cmd\Reports\Http\Controllers;
 use Cmd\Reports\Http\Requests\ProspectListRequest;
 use Cmd\Reports\Jobs\BuildProspectList;
 use Cmd\Reports\Repositories\ProspectListExportFiles;
+use Cmd\Reports\Repositories\ProspectListExports;
 use Cmd\Reports\Repositories\ProspectListRepository;
 use Cmd\Reports\Services\ProspectCampaignCsv;
 use Cmd\Reports\Services\ProspectExportInspector;
@@ -32,6 +33,11 @@ final class ProspectListController
 
     public function count(ProspectListRequest $request): JsonResponse
     {
+        // A count while a file is being made would read the people that file is still stamping.
+        if (ProspectListExports::active() !== null) {
+            return $this->exportRunning();
+        }
+
         return $this->submit($request, null, now('America/Los_Angeles')->toDateString());
     }
 
@@ -56,10 +62,62 @@ final class ProspectListController
         }
 
         $rowsPerFile = $request->validated('rows_per_file');
+        $rowsPerFile = $rowsPerFile === null ? null : (int) $rowsPerFile;
         $campaign = $request->validated('campaign');
         $columns = $campaign === null ? $request->validated('columns') : array_keys(ProspectCampaignCsv::COLUMNS);
 
-        return $this->submit($request, $columns, $count['as_of'], $rowLimit, $rowsPerFile === null ? null : (int) $rowsPerFile, $campaign);
+        $id = strtolower($request->validated('id'));
+        $key = $this->key($request, $id);
+        if (ProspectListRuns::store()->get($key) !== null) {
+            // The same request again (a retry): answer with the file already being made.
+            return $this->submit($request, $columns, $count['as_of'], $rowLimit, $rowsPerFile, $campaign);
+        }
+        if (! ProspectListExports::start($key, $id, (string) $request->header('X-Prospect-Tenant'), (string) $request->header('X-Prospect-Actor'),
+            $request->validated('filters'), $columns, $rowLimit, $rowsPerFile)) {
+            return $this->exportRunning();
+        }
+        try {
+            return $this->submit($request, $columns, $count['as_of'], $rowLimit, $rowsPerFile, $campaign);
+        } catch (Throwable $error) {
+            ProspectListExports::forget($key);
+            throw $error;
+        }
+    }
+
+    /** The file being made right now, for any company; only its own company sees who made it and how far it is. */
+    public function active(Request $request): JsonResponse
+    {
+        $export = ProspectListExports::active();
+        if ($export === null) {
+            return response()->json(['active' => null])->header('Cache-Control', 'no-store');
+        }
+        $active = $export->tenant === $request->header('X-Prospect-Tenant')
+            ? ProspectListExports::present($export)
+            : ['other_tenant' => true, 'status' => ProspectListExports::RUNNING];
+
+        return response()->json(['active' => $active])->header('Cache-Control', 'no-store');
+    }
+
+    /** Every file this company made on the page, newest first. */
+    public function history(Request $request): JsonResponse
+    {
+        $page = filter_var($request->query('page', '1'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 100000]]);
+        $perPage = filter_var($request->query('per_page', '10'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 50]]);
+        if ($page === false || $perPage === false) {
+            throw ValidationException::withMessages(['page' => 'Choose a valid page.']);
+        }
+
+        return response()->json(ProspectListExports::history((string) $request->header('X-Prospect-Tenant'), $page, $perPage))
+            ->header('Cache-Control', 'no-store');
+    }
+
+    /** A file from the history, for anyone of the company that made it, as long as the file is still stored. */
+    public function historyDownload(Request $request, string $export, ?string $part = null): JsonResponse
+    {
+        $row = ProspectListExports::find((string) $request->header('X-Prospect-Tenant'), (int) $export);
+        abort_unless($row !== null && $row->status === ProspectListExports::COMPLETED, 404);
+
+        return $this->temporaryDownload($request, (string) $row->export_key, (int) $row->file_count, $row->rows_per_file !== null, $part, (string) $row->run_id);
     }
 
     public function show(Request $request, string $id): JsonResponse
@@ -72,18 +130,23 @@ final class ProspectListController
         $run = $this->find($request, $id);
         abort_unless($run['kind'] === 'export' && $run['status'] === 'completed', 404);
         $fileCount = $run['file_count'] ?? (isset($run['export_summary']['tcpa_scrub']) && $run['count'] === 0 ? 0 : 1);
+
+        return $this->temporaryDownload($request, $this->key($request, $id), $fileCount, isset($run['rows_per_file']), $part, (string) $run['id']);
+    }
+
+    private function temporaryDownload(Request $request, string $key, int $fileCount, bool $split, ?string $part, string $runId): JsonResponse
+    {
         $partNumber = $part === null ? 1 : filter_var($part, FILTER_VALIDATE_INT);
         abort_unless($partNumber !== false && $partNumber >= 1 && $partNumber <= $fileCount, 404);
 
-        $split = isset($run['rows_per_file']);
-        $key = $this->key($request, $id);
         $path = ProspectListRuns::artifact($key, $split ? $partNumber : null);
         $disk = Storage::disk(config('prospect-list-builder.disk'));
         abort_unless($disk->exists($path), 404);
         $campaignId = ProspectListExportFiles::find($key, $partNumber);
+        // Monther, Dec 7, 2026: files are named like CampaignLeads-1000000005.csv.
         $fileName = $campaignId === null
-            ? 'prospect-list-'.$run['id'].($split ? '-part-'.$partNumber : '').'.csv'
-            : $campaignId.'.csv';
+            ? 'prospect-list-'.$runId.($split ? '-part-'.$partNumber : '').'.csv'
+            : 'CampaignLeads-'.$campaignId.'.csv';
 
         Log::info('Prospect campaign download requested.', [
             'campaign_id' => $campaignId,
@@ -205,6 +268,14 @@ final class ProspectListController
         }
 
         return response()->json($this->publicState($run), 202);
+    }
+
+    private function exportRunning(): JsonResponse
+    {
+        return response()->json([
+            'message' => 'A file is being made. Try again when it is ready.',
+            'reason' => 'export_running',
+        ], 409);
     }
 
     private function key(Request $request, string $id): string

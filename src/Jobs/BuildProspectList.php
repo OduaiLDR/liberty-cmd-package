@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Cmd\Reports\Jobs;
 
+use Cmd\Reports\Repositories\ProspectListExports;
 use Cmd\Reports\Repositories\ProspectListRepository;
 use Cmd\Reports\Services\ProspectCampaignCsv;
 use Cmd\Reports\Services\ProspectListCsvFiles;
@@ -98,7 +99,8 @@ final class BuildProspectList implements ShouldQueue
             ? app(TcpaLitigatorScrubber::class)
             : null;
         $queryColumns = $campaign === null ? $columns : ProspectCampaignCsv::PROSPECT_COLUMNS;
-        if ($scrubber !== null && ! in_array('phone', $queryColumns, true)) {
+        // Every number is checked against our contacts, and screened when the scrub is on.
+        if (! in_array('phone', $queryColumns, true)) {
             $queryColumns[] = 'phone';
         }
         $scrubSummary = ['matched' => 0, 'invalid_phone' => 0];
@@ -106,19 +108,28 @@ final class BuildProspectList implements ShouldQueue
         $count = 0;
         $invalidMobile = 0;
         $noMailerId = 0;
+        $existingContacts = 0;
         $definitions = ProspectListFields::columns();
         $headers = $campaign === null ? array_map(ProspectListFields::csvHeader(...), $columns) : $columns;
         $campaignIndex = array_search('campaign_id', $columns, true);
         $rowsPerFile = $this->rowsPerFile ?? null;
+        // Every file is written like the campaign file Sam sent (Dec 4, 2026): all values quoted, Windows line endings.
         $files = new ProspectListCsvFiles(
             Storage::disk(config('prospect-list-builder.disk')), $this->key, $headers, $rowsPerFile,
             mailerId: $campaign['mailer_id'] ?? null, campaignColumnIndex: $campaignIndex === false ? null : $campaignIndex,
-            quoteAll: $campaign !== null,
+            quoteAll: true,
         );
         $useExistingMailerIds = $campaign !== null && ! isset($campaign['mailer_id']);
+        // A list with the External ID column gets an ID on every row, as the campaign file does (Monther, Dec 7, 2026:
+        // the columns picked on the page make the file); a person without one is left out and the next one takes the place.
+        $requireListedMailerId = $campaign === null && in_array('external_system_id', $columns, true);
+        $mobileIndex = $campaign === null ? array_search('mobile_number', $columns, true) : false;
         $present = array_fill_keys($columns, 0);
         $states = [];
         $stateIndex = array_search($campaign === null ? 'state' : 'state_code', $columns, true);
+        if ($stateIndex === false && $campaign === null) {
+            $stateIndex = array_search('state_code', $columns, true);
+        }
         // Jobs already queued before this change have no requested size.
         $target = $this->rowLimit ?? 10_000;
         // Rows left out (no mailer ID, no US mobile, screening) are replaced by the next people, up to this many in all:
@@ -137,7 +148,7 @@ final class BuildProspectList implements ShouldQueue
                 throw new RuntimeException('Unable to track prospect list history.');
             }
             $prospects->eachBatch($this->filters, $queryColumns, $asOf, $target,
-                function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $prospects, $readCap, $report, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId): int|false {
+                function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $requireListedMailerId, $mobileIndex, $prospects, $readCap, $report, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId, &$existingContacts): int|false {
                     if ($offered >= $readCap) {
                         return false;
                     }
@@ -150,6 +161,19 @@ final class BuildProspectList implements ShouldQueue
                         $withId = $rows->filter(static fn (object $row): bool => trim((string) ($mailerIds[$row->prospect_id] ?? '')) !== '')->values();
                         $noMailerId += $rows->count() - $withId->count();
                         $rows = $withId;
+                    } elseif ($requireListedMailerId) {
+                        $withId = $rows->filter(static fn (object $row): bool => trim((string) ($row->external_system_id ?? '')) !== '')->values();
+                        $noMailerId += $rows->count() - $withId->count();
+                        $rows = $withId;
+                    }
+                    // A number that already belongs to a contact of any company is never sent (Sam, Dec 7, 2026). Checked before
+                    // screening, so it costs no vendor credit; the next person takes the place.
+                    $phones = $rows->map(static fn (object $row): ?string => ProspectListFields::usPhoneDigits($row->phone ?? null))->filter()->values()->all();
+                    $known = $phones === [] ? [] : $prospects->existingContactPhones($phones);
+                    if ($known !== []) {
+                        $notKnown = $rows->filter(static fn (object $row): bool => ! isset($known[ProspectListFields::usPhoneDigits($row->phone ?? null) ?? '']))->values();
+                        $existingContacts += $rows->count() - $notKnown->count();
+                        $rows = $notKnown;
                     }
                     if ($scrubber !== null && $rows->isNotEmpty()) {
                         $scrubbed = $scrubber->filter($rows);
@@ -164,6 +188,10 @@ final class BuildProspectList implements ShouldQueue
                         $cells = $campaign === null
                             ? array_map(static fn (string $field): mixed => ProspectListFields::csvCell($row, $field, $definitions[$field][3]), $columns)
                             : ProspectCampaignCsv::cells($row, $campaign, $mailerIds[$row->prospect_id] ?? null);
+                        if ($cells !== null && $mobileIndex !== false && $cells[$mobileIndex] === null) {
+                            // The Mobile Number column needs a usable US number, as the campaign file does.
+                            $cells = null;
+                        }
                         if ($cells === null) {
                             $invalidMobile++;
                             continue;
@@ -190,6 +218,7 @@ final class BuildProspectList implements ShouldQueue
                     if ($writtenIds !== [] && is_resource($idStream)) {
                         $this->writeRow($idStream, $writtenIds);
                     }
+                    ProspectListExports::progress($this->key, $count);
 
                     return count($writtenIds);
                 }, $history);
@@ -197,6 +226,7 @@ final class BuildProspectList implements ShouldQueue
 
             if (is_resource($idStream) && $count > 0) {
                 rewind($idStream);
+                ProspectListExports::heartbeat($this->key);
                 $prospects->stamp($this->idBatches($idStream), now('America/Los_Angeles'));
             }
         } catch (Throwable $error) {
@@ -221,14 +251,15 @@ final class BuildProspectList implements ShouldQueue
                 'id' => $id, 'label' => $label, 'present' => $present[$id],
             ], $columns, $headers),
             'states' => $states,
+            'existing_contacts' => $existingContacts,
         ];
         if ($scrubber !== null) {
             $summary['tcpa_scrub'] = $scrubSummary;
         }
-        if ($campaign !== null) {
+        if ($campaign !== null || $mobileIndex !== false) {
             $summary['invalid_mobile'] = $invalidMobile;
         }
-        if ($useExistingMailerIds) {
+        if ($useExistingMailerIds || $requireListedMailerId) {
             $summary['no_mailer_id'] = $noMailerId;
         }
         if (isset($present['external_system_id'])) {
@@ -243,12 +274,14 @@ final class BuildProspectList implements ShouldQueue
             'tcpa_scrub' => $summary['tcpa_scrub'] ?? null,
             'invalid_mobile' => $summary['invalid_mobile'] ?? null,
             'no_mailer_id' => $summary['no_mailer_id'] ?? null,
+            'existing_contacts' => $existingContacts,
             'rows_offered' => $offered,
             'report' => $summary['report'],
             'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile,
         ]);
 
         arsort($summary['states']);
+        ProspectListExports::complete($this->key, $count, $fileCount, $summary);
 
         return ['count' => $count, 'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile, 'export_summary' => $summary];
     }
@@ -271,6 +304,9 @@ final class BuildProspectList implements ShouldQueue
 
     public function failed(?Throwable $error): void
     {
+        if ($this->columns !== null) {
+            ProspectListExports::fail($this->key, $error instanceof TcpaScrubUnavailable ? 'tcpa_scrub' : null);
+        }
         $store = ProspectListRuns::store();
         $run = $store->get($this->key);
         if (is_array($run) && $run['status'] === 'pending') {
