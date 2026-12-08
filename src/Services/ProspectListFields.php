@@ -16,6 +16,18 @@ final class ProspectListFields
         'external_system_id' => ['External ID', null, null, 'text', null],
         'campaign_id' => ['Campaign', null, null, 'text', null],
         'personal_loan_amount' => ['Personal Loan Amount', 't.'.self::TU_DEBT_COLUMN, null, 'number', null],
+        'country_code' => ['Country Code', null, null, 'text', null],
+        'state_code' => ['State Code', 'p.State', null, 'text', null],
+        'mobile_number' => ['Mobile Number', 'p.Phone', null, 'text', null],
+    ];
+
+    /**
+     * The columns a new list starts with, in this order; the page can still add, remove and move them (Monther, Dec 7,
+     * 2026). It is the campaign file's layout, so a file made with them is ready to send as it is.
+     */
+    public const DEFAULT_COLUMNS = [
+        'campaign_id', 'first_name', 'last_name', 'country_code', 'state_code',
+        'mobile_number', 'external_system_id', 'source', 'personal_loan_amount',
     ];
 
     /** @var array<string, array{string, string, string|null, string, string|null}> */
@@ -61,9 +73,10 @@ final class ProspectListFields
         return array_diff_key(self::columns(), self::EXPORT_COLUMNS);
     }
 
+    /** A column of the campaign layout keeps its campaign name in the file (first_name, not First Name), wherever it is. */
     public static function csvHeader(string $field): string
     {
-        return isset(self::EXPORT_COLUMNS[$field]) ? $field : self::columns()[$field][0];
+        return isset(self::EXPORT_COLUMNS[$field]) || in_array($field, self::DEFAULT_COLUMNS, true) ? $field : self::columns()[$field][0];
     }
 
     /** @return array<string, array{string, string, string, string, string}> */
@@ -91,7 +104,21 @@ final class ProspectListFields
         if ($field === 'campaign_id') {
             return null;
         }
+        if ($field === 'country_code') {
+            return 'US';
+        }
         $value = $row->{$field};
+        if ($field === 'state_code') {
+            $state = strtoupper(trim((string) $value));
+
+            return preg_match('/\A[A-Z]{2}\z/', $state) === 1 ? $state : '';
+        }
+        if ($field === 'mobile_number') {
+            // Null when there is no usable US number: the export leaves that person out.
+            $phone = self::usPhoneDigits($value);
+
+            return $phone === null ? null : sprintf('(%s) %s-%s', substr($phone, 0, 3), substr($phone, 3, 3), substr($phone, 6));
+        }
         if ($field === 'personal_loan_amount') {
             $debt = is_numeric($value) ? BigDecimal::of((string) $value) : null;
 
@@ -146,12 +173,16 @@ final class ProspectListFields
             if ($tuField !== null) {
                 $tuName = "$group / {$tuField[2]}";
             }
-            $columns[] = compact('id', 'label', 'column', 'tuName', 'type', 'filter', 'group', 'description');
+            // The page shows each column under the name it gets in the file.
+            $columns[] = [...compact('id', 'label', 'column', 'tuName', 'type', 'filter', 'group', 'description'), 'csv_header' => self::csvHeader($id)];
         }
 
         return [
             'columns' => $columns,
             'campaign_columns' => ProspectCampaignCsv::catalog(),
+            'default_columns' => self::DEFAULT_COLUMNS,
+            // Files are kept with their report and can be downloaded again; one file is made at a time.
+            'export_history' => true,
             // The campaign file is ready to send as it is: each person's loan amount, a mailer ID on every row, all quoted.
             'campaign_file' => true,
             // Every export carries the short report (net news, drop offs, data age).

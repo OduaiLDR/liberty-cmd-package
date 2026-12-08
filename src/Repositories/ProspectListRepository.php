@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Cmd\Reports\Repositories;
 
 use Cmd\Reports\Services\ProspectListFields;
+use Cmd\Reports\Services\SmsPhoneNumbersSql;
 use Cmd\Reports\Services\SmsReceivedDates;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
@@ -348,6 +349,37 @@ SQL;
                 return;
             }
         }
+    }
+
+    /**
+     * The numbers, as 10 digits, that already belong to a contact of any company we sync (TblPhoneNumbers, Phone1-4).
+     *
+     * Sam, Dec 7, 2026: a Progress Law client got a text from a List Builder file. Files relied on TblProspects.Contacted,
+     * which a separate job sets now and then; the SMS and mail drop exports check every number live, and so does this.
+     *
+     * @param list<string> $phones 10-digit numbers
+     * @return array<string, true>
+     */
+    public function existingContactPhones(array $phones): array
+    {
+        $contacted = [];
+        foreach (array_chunk(array_values(array_unique($phones)), 900) as $chunk) {
+            $lookups = [];
+            // Strings, not numbers: SQL Server would turn the IN list into int and overflow on 11 digits.
+            foreach ($chunk as $phone) {
+                $lookups[] = (string) $phone;
+                $lookups[] = '1'.$phone;
+            }
+            $contactRows = config('sms-exports.wide_phone_contacts_enabled', false)
+                ? $this->connection()->query()->fromRaw(SmsPhoneNumbersSql::from('contact_numbers', '', true))
+                : $this->table('TblPhoneNumbers');
+            foreach ($contactRows->whereIn('Phone', $lookups)->pluck('Phone') as $phone) {
+                $phone = (string) $phone;
+                $contacted[strlen($phone) === 11 ? substr($phone, 1) : $phone] = true;
+            }
+        }
+
+        return $contacted;
     }
 
     /**
