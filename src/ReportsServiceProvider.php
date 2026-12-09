@@ -2,6 +2,7 @@
 
 namespace Cmd\Reports;
 
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\ServiceProvider;
 use Cmd\Reports\Console\Commands\ImportCompanyHolidays;
 use Cmd\Reports\Console\Commands\ReferralCommissions\ProcessReferralCommissions;
@@ -10,6 +11,7 @@ use Cmd\Reports\Console\Commands\TestDatabaseConnections;
 use Cmd\Reports\Console\Commands\SyncBalances;
 use Cmd\Reports\Console\Commands\SyncBalancesHistory;
 use Cmd\Reports\Console\Commands\SyncEPFData;
+use Cmd\Reports\Console\Commands\SyncEpfReversals;
 use Cmd\Reports\Console\Commands\UpdateEPFRates;
 use Cmd\Reports\Console\Commands\SyncNGOEPFClearRates;
 use Cmd\Reports\Console\Commands\SyncEnrollmentPlans;
@@ -113,6 +115,7 @@ class ReportsServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__ . '/../config/sms-exports.php', 'sms-exports');
         $this->mergeConfigFrom(__DIR__ . '/../config/prospect-list-builder.php', 'prospect-list-builder');
+        $this->mergeConfigFrom(__DIR__ . '/../config/epf-reversals.php', 'epf-reversals');
         if (config('cache.stores.'.\Cmd\Reports\Services\ProspectListRuns::STORE) === null) {
             config(['cache.stores.'.\Cmd\Reports\Services\ProspectListRuns::STORE
                 => \Cmd\Reports\Services\ProspectListRuns::storeConfig((array) config('cache.stores.database', []))]);
@@ -206,6 +209,12 @@ class ReportsServiceProvider extends ServiceProvider
 
         // Register console commands
         if ($this->app->runningInConsole()) {
+            if (config('epf-reversals.daily_enabled')) {
+                $this->callAfterResolving(Schedule::class, static function (Schedule $schedule): void {
+                    $schedule->command('sync:epf-reversals')
+                        ->dailyAt('04:00')->timezone('America/Los_Angeles')->withoutOverlapping(30);
+                });
+            }
             $this->commands([
                 TestDatabaseConnections::class,
                 SyncBalances::class,
@@ -217,6 +226,7 @@ class ReportsServiceProvider extends ServiceProvider
                 SyncFirstPaymentClearedDate::class,
                 SyncTimeInProgram::class,
                 SyncEPFData::class,
+                SyncEpfReversals::class,
                 UpdateEPFRates::class,
                 SyncNGOEPFClearRates::class,
                 SyncSettlementData::class,
