@@ -10,6 +10,7 @@ use Cmd\Reports\Console\Commands\TestDatabaseConnections;
 use Cmd\Reports\Console\Commands\SyncBalances;
 use Cmd\Reports\Console\Commands\SyncBalancesHistory;
 use Cmd\Reports\Console\Commands\SyncEPFData;
+use Cmd\Reports\Console\Commands\SyncEpfReversals;
 use Cmd\Reports\Console\Commands\UpdateEPFRates;
 use Cmd\Reports\Console\Commands\SyncNGOEPFClearRates;
 use Cmd\Reports\Console\Commands\SyncEnrollmentPlans;
@@ -217,6 +218,7 @@ class ReportsServiceProvider extends ServiceProvider
                 SyncFirstPaymentClearedDate::class,
                 SyncTimeInProgram::class,
                 SyncEPFData::class,
+                SyncEpfReversals::class,
                 UpdateEPFRates::class,
                 SyncNGOEPFClearRates::class,
                 SyncSettlementData::class,
