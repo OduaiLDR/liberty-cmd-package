@@ -60,6 +60,9 @@ SQL;
     /** @var array{0: string|null}|null */
     private ?array $latestTuFile = null;
 
+    /** Set only while a later part of a request is read: people marked as sent on or after this date are skipped. */
+    private ?string $exportedBefore = null;
+
     public function count(array $filters, Carbon $asOf): int
     {
         return $this->withQueryTimeout(240, fn (): int => $this->filtered($filters, $asOf)->count());
@@ -72,8 +75,21 @@ SQL;
      * With $history every row carries first_seen and last_seen (its first and last TU file, Y-m-d or null), and the
      * people first seen in the newest TU file come first (Sam, Dec 4, 2026: "it needs to always prioritize net news
      * ... This is not a filter this is in the hard code"). Newest mailed pulls keep their own mail-date order.
+     *
+     * $exportedBefore (Y-m-d) is for the later parts of one request: anyone marked as sent on or after that date, as the
+     * earlier parts' people are, is skipped even when the user chose no suppression. It is not a user filter.
      */
-    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false): void
+    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+    {
+        $this->exportedBefore = $exportedBefore;
+        try {
+            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history);
+        } finally {
+            $this->exportedBefore = null;
+        }
+    }
+
+    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history): void
     {
         $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history): void {
             if (! empty($filters['fresh_mailed'])) {
@@ -606,6 +622,9 @@ SQL;
 
         $this->applyEligibility($query, $filters, $needsTu);
         $this->applyFilters($query, $filters, $asOf, $matchMail);
+        if ($this->exportedBefore !== null) {
+            $query->where(fn (Builder $dates) => $dates->whereNull('p.Latest_Export_Date')->orWhere('p.Latest_Export_Date', '<', $this->exportedBefore));
+        }
 
         return $query;
     }

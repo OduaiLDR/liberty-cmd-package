@@ -34,23 +34,8 @@ final class ProspectListExports
     public static function start(string $key, string $runId, string $tenant, string $actor, array $filters, array $columns, int $rowLimit, ?int $rowsPerFile): bool
     {
         self::releaseStale();
-        $now = self::now();
         try {
-            self::table()->insert([
-                'export_key' => $key,
-                'run_id' => strtolower($runId),
-                'tenant' => $tenant,
-                'actor' => $actor,
-                'active_slot' => self::SLOT,
-                'status' => self::RUNNING,
-                'filters' => json_encode($filters, JSON_THROW_ON_ERROR),
-                'columns' => json_encode(array_values($columns), JSON_THROW_ON_ERROR),
-                'row_limit' => $rowLimit,
-                'rows_per_file' => $rowsPerFile,
-                'rows_written' => 0,
-                'started_at' => $now,
-                'updated_at' => $now,
-            ]);
+            self::table()->insert(self::runningRow($key, $runId, $tenant, $actor, $filters, $columns, $rowLimit, $rowsPerFile));
         } catch (UniqueConstraintViolationException) {
             return false;
         }
@@ -96,6 +81,28 @@ final class ProspectListExports
             'finished_at' => $now,
             'updated_at' => $now,
         ]);
+    }
+
+    /**
+     * Finishes one part of a request and starts the next in the same step, so no other file can start in between
+     * (a request that reached its time limit goes on in parts). The finished part names the next one in its summary.
+     *
+     * @return array{0: int, 1: int} the finished and the new export id
+     */
+    public static function completeAndContinue(string $key, int $rowCount, int $fileCount, array $summary, string $nextKey, string $nextRunId,
+        string $tenant, string $actor, array $filters, array $columns, int $rowLimit, ?int $rowsPerFile): array
+    {
+        return DB::transaction(static function () use ($key, $rowCount, $fileCount, $summary, $nextKey, $nextRunId, $tenant, $actor, $filters, $columns, $rowLimit, $rowsPerFile): array {
+            self::complete($key, $rowCount, $fileCount, $summary);
+            $exportId = (int) self::table()->where('export_key', $key)->value('id');
+            $nextId = (int) self::table()->insertGetId(self::runningRow($nextKey, $nextRunId, $tenant, $actor, $filters, $columns, $rowLimit, $rowsPerFile));
+            unset($summary['fields']);
+            self::table()->where('export_key', $key)->update([
+                'summary' => json_encode([...$summary, 'continued_by' => $nextId], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
+            ]);
+
+            return [$exportId, $nextId];
+        });
     }
 
     public static function fail(string $key, ?string $reason): void
@@ -164,6 +171,28 @@ final class ProspectListExports
                 'campaign_id' => (string) $part->id,
                 'rows' => $part->row_count === null ? null : (int) $part->row_count,
             ], array_filter($parts, static fn (object $part): bool => $part->row_count !== null))) : [],
+        ];
+    }
+
+    /** @return array<string, mixed> a new export that holds the one file at a time slot */
+    private static function runningRow(string $key, string $runId, string $tenant, string $actor, array $filters, array $columns, int $rowLimit, ?int $rowsPerFile): array
+    {
+        $now = self::now();
+
+        return [
+            'export_key' => $key,
+            'run_id' => strtolower($runId),
+            'tenant' => $tenant,
+            'actor' => $actor,
+            'active_slot' => self::SLOT,
+            'status' => self::RUNNING,
+            'filters' => json_encode($filters, JSON_THROW_ON_ERROR),
+            'columns' => json_encode(array_values($columns), JSON_THROW_ON_ERROR),
+            'row_limit' => $rowLimit,
+            'rows_per_file' => $rowsPerFile,
+            'rows_written' => 0,
+            'started_at' => $now,
+            'updated_at' => $now,
         ];
     }
 

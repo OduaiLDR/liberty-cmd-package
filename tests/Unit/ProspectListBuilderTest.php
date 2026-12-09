@@ -29,6 +29,7 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Facades\Log;
@@ -1664,4 +1665,303 @@ test('an export read that times out is read again after a pause, and any other e
         Facade::clearResolvedInstance('log');
         Mockery::close();
     }
+});
+
+test('an export that stops on a database timeout keeps and marks the rows it already made', function (string $scenario): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    // Hands the first two people to the export, then the database stops answering (or stops before anyone).
+    $prospects = new class($this->connection, $scenario) extends ProspectListRepository {
+        public function __construct(private SQLiteConnection $database, private string $scenario) {}
+
+        protected function connection(): ConnectionInterface
+        {
+            return $this->database;
+        }
+
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+        {
+            parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
+                if ($this->scenario === 'after two rows') {
+                    $consume($rows->take(2)->values());
+                }
+                throw new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired');
+            }, $history, $exportedBefore);
+        }
+    };
+
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        $csvRows = [];
+        $cache = new CacheRepository(new ArrayStore());
+        $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $keeps = $scenario === 'after two rows';
+        $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+            ->times($keeps ? 1 : 0)->andReturnUsing(function (string $path, $stream) use (&$csvRows): bool {
+                while (($row = fgetcsv($stream, escape: '')) !== false) {
+                    $csvRows[] = $row;
+                }
+
+                return true;
+            });
+        $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->times($keeps ? 1 : 0)->andReturn(true);
+        $disk->shouldReceive('delete', 'deleteDirectory')->andReturn(true);
+        $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+        $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+        Storage::swap($storage);
+        $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+        Cache::swap($cacheManager);
+        $logger = Mockery::spy(\Psr\Log\LoggerInterface::class);
+        Log::swap($logger);
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        $cache->put($key, ['status' => 'pending']);
+        $job = new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4);
+        if (! $keeps) {
+            expect(fn () => $job->handle($prospects))->toThrow(PDOException::class, 'Query timeout expired');
+            expect($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(0);
+            $logger->shouldNotHaveReceived('warning');
+
+            return;
+        }
+
+        $job->handle($prospects);
+        $run = $cache->get($key);
+        expect($run['status'])->toBe('completed')
+            ->and($run['count'])->toBe(2)
+            ->and($run['export_summary']['stopped_early'])->toBe(['reason' => 'database', 'rows_asked' => 4])
+            ->and($csvRows)->toHaveCount(3)
+            ->and($csvRows[0])->toBe(['Full Name'])
+            // Only the two people in the file are marked as sent, so the next file starts with the people after them.
+            ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(2);
+        $logger->shouldHaveReceived('warning')->once()->withArgs(static fn (string $message, array $context): bool => $context['reason'] === 'database'
+            && $context['rows'] === 2 && $context['error'] === PDOException::class && ! str_contains(json_encode($context), 'SQLSTATE'));
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+})->with(['after two rows', 'before any row']);
+
+test('an export stops reading before its time limit and keeps what it has', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => false, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    try {
+        $cache = new CacheRepository(new ArrayStore());
+        $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $disk->shouldReceive('put')->andReturn(true);
+        $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+        $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+        Storage::swap($storage);
+        $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+        Cache::swap($cacheManager);
+        Log::swap(Mockery::spy(\Psr\Log\LoggerInterface::class));
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        $cache->put($key, ['status' => 'pending']);
+        $job = new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4);
+        // A job with no time left past the finishing margin reads nothing more.
+        $job->timeout = BuildProspectList::EXPORT_FINISH_MARGIN_SECONDS;
+        $job->handle($this->prospects);
+
+        expect($cache->get($key))->toMatchArray(['status' => 'completed', 'count' => 0])
+            ->and($cache->get($key)['export_summary']['stopped_early'])->toBe(['reason' => 'time_limit', 'rows_asked' => 4]);
+    } finally {
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+});
+
+/**
+ * A repository that hands the export two people, then moves the clock past the export's time limit (or stops the
+ * database), as a long file does. It records the skip date each read was given.
+ */
+function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): ProspectListRepository
+{
+    return new class($connection, $stop) extends ProspectListRepository {
+        /** @var list<string|null> */
+        public array $skipDates = [];
+
+        public function __construct(private SQLiteConnection $database, private string $stop) {}
+
+        protected function connection(): ConnectionInterface
+        {
+            return $this->database;
+        }
+
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+        {
+            $this->skipDates[] = $exportedBefore;
+            parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
+                $consume($rows->take(2)->values());
+                if ($this->stop === 'database') {
+                    throw new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired');
+                }
+                Carbon::setTestNow(Carbon::now()->addSeconds(BuildProspectList::EXPORT_TIMEOUT_SECONDS));
+
+                return $consume($rows->slice(2)->values());
+            }, $history, $exportedBefore);
+        }
+    };
+}
+
+/** Disk, run store and log for an export job; returns the run store and the log spy. */
+function exportJobFixtures(): array
+{
+    $cache = new CacheRepository(new ArrayStore());
+    $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+    $disk->shouldReceive('put')->andReturn(true);
+    $disk->shouldReceive('delete', 'deleteDirectory')->andReturn(true);
+    $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+    $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+    Storage::swap($storage);
+    $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+    $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+    Cache::swap($cacheManager);
+    $logger = Mockery::spy(\Psr\Log\LoggerInterface::class);
+    Log::swap($logger);
+
+    return [$cache, $logger];
+}
+
+test('an export that reaches its time limit goes on in a new part for the rows still missing', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $prospects = prospectsThatRunOutOfTime($this->connection, 'time limit');
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        [$cache, $logger] = exportJobFixtures();
+        $dispatched = [];
+        $dispatcher = Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class);
+        $dispatcher->shouldReceive('dispatch')->once()->andReturnUsing(function (object $job) use (&$dispatched): void {
+            $dispatched[] = $job;
+        });
+        Container::getInstance()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, $dispatcher);
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        expect(ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null))->toBeTrue();
+        $cache->put($key, ['id' => 'export', 'status' => 'pending', 'campaign' => null]);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4))->handle($prospects);
+
+        // This part is finished with what it made and names the part that goes on.
+        $run = $cache->get($key);
+        expect($run['status'])->toBe('completed')
+            ->and($run['count'])->toBe(2)
+            ->and($run['export_summary']['stopped_early'])->toBe(['reason' => 'time_limit', 'rows_asked' => 4])
+            ->and($run['export_summary']['continued_by'])->toBe(2)
+            ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(2);
+
+        // The slot went straight to the next part, which asks only for the rows still missing.
+        $rows = $this->connection->table('prospect_list_exports')->orderBy('id')->get();
+        expect($rows)->toHaveCount(2)
+            ->and([$rows[0]->status, $rows[0]->active_slot, json_decode($rows[0]->summary, true)['continued_by']])->toBe(['completed', null, 2])
+            ->and([$rows[1]->status, $rows[1]->active_slot, (int) $rows[1]->row_limit, $rows[1]->filters, $rows[1]->columns])
+            ->toBe(['running', 'export', 2, '[]', '["full_name"]'])
+            ->and(ProspectListExports::active()?->id)->toBe($rows[1]->id);
+
+        expect($dispatched)->toHaveCount(1);
+        $next = $dispatched[0];
+        expect($next)->toBeInstanceOf(BuildProspectList::class)
+            ->and($next->rowLimit)->toBe(2)
+            ->and($next->continuation)->toBe(['exported_before' => '2026-12-08', 'part' => 2, 'continues' => 1, 'requested' => 4])
+            ->and($next->key)->toBe(ProspectListRuns::key('lendingtower', 'actor', $next->id))
+            ->and($next->key)->toBe($rows[1]->export_key)
+            ->and($cache->get($next->key))->toMatchArray([
+                'id' => $next->id, 'kind' => 'export', 'status' => 'pending', 'row_limit' => 2, 'as_of' => '2026-12-08', 'continues_run' => 'export',
+            ]);
+        $logger->shouldHaveReceived('info')->withArgs(static fn (string $message, array $context = []): bool => $message === 'Prospect list export continues in a new part.'
+            && $context['part'] === 2 && $context['rows_left'] === 2)->once();
+
+        // The next part skips everyone marked as sent since the first part, and says which part it is when it ends.
+        $nextRun = $cache->get($next->key);
+        Carbon::setTestNow(Carbon::parse('2026-12-08 12:00:00', 'America/Los_Angeles'));
+        $next->handle($this->prospects);
+        expect($cache->get($next->key)['export_summary'])->toMatchArray(['part' => 2, 'continues' => 1])
+            ->and($cache->get($next->key)['export_summary'])->not->toHaveKey('continued_by')
+            ->and($nextRun['status'])->toBe('pending')
+            ->and(ProspectListExports::active())->toBeNull()
+            ->and($this->connection->table('prospect_list_exports')->where('id', 2)->value('status'))->toBe('completed');
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+});
+
+test('an export does not go on after a database stop, without export history, or past its last part', function (string $scenario): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => $scenario !== 'history off',
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $prospects = prospectsThatRunOutOfTime($this->connection, $scenario === 'database' ? 'database' : 'time limit');
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        [$cache, $logger] = exportJobFixtures();
+        $dispatcher = Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class);
+        $dispatcher->shouldNotReceive('dispatch');
+        Container::getInstance()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, $dispatcher);
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null);
+        $cache->put($key, ['id' => 'export', 'status' => 'pending', 'campaign' => null]);
+        $continuation = $scenario === 'last part' ? ['exported_before' => '2026-12-07', 'part' => BuildProspectList::MAX_PARTS, 'continues' => 9, 'requested' => 100] : null;
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4, continuation: $continuation))->handle($prospects);
+
+        $summary = $cache->get($key)['export_summary'];
+        expect($cache->get($key)['status'])->toBe('completed')
+            ->and($summary['stopped_early']['reason'])->toBe($scenario === 'database' ? 'database' : 'time_limit')
+            ->and($summary)->not->toHaveKey('continued_by')
+            ->and(ProspectListExports::active())->toBeNull()
+            ->and($prospects->skipDates)->toBe([$scenario === 'last part' ? '2026-12-07' : null]);
+        match ($scenario) {
+            'history off' => $logger->shouldHaveReceived('info')->withArgs(static fn (string $message): bool => str_contains($message, 'export history is off'))->once(),
+            'last part' => $logger->shouldHaveReceived('warning')->withArgs(static fn (string $message): bool => str_contains($message, 'reached its last part'))->once(),
+            default => null,
+        };
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+})->with(['database', 'history off', 'last part']);
+
+test('a later part of a request skips people marked as sent since its first part, and only that read', function (): void {
+    $read = function (?string $exportedBefore): array {
+        $seen = [];
+        $this->prospects->eachBatch([], ['full_name'], Carbon::parse('2026-12-08'), 100, function (Collection $rows) use (&$seen): ?int {
+            foreach ($rows as $row) {
+                $seen[] = (int) $row->prospect_id;
+            }
+
+            return null;
+        }, false, $exportedBefore);
+        sort($seen);
+
+        return $seen;
+    };
+    $everyone = $read(null);
+    expect(count($everyone))->toBeGreaterThanOrEqual(2);
+    $this->connection->table('TblProspects')->where('PK', $everyone[0])->update(['Latest_Export_Date' => '2026-12-08']);
+    $this->connection->table('TblProspects')->where('PK', $everyone[1])->update(['Latest_Export_Date' => '2026-12-07']);
+
+    expect($read('2026-12-08'))->toBe(array_values(array_slice($everyone, 1)))
+        // The skip date is not kept for the next read.
+        ->and($read(null))->toBe($everyone);
 });
