@@ -1834,64 +1834,318 @@ function exportJobFixtures(): array
     return [$cache, $logger];
 }
 
-test('an export that reaches its time limit goes on in a new part for the rows still missing', function (): void {
+/**
+ * A disk kept in memory that stores, reads and deletes files the way the export's real disk does, so a test can read
+ * the file a request made in several steps. It refuses copy and move: on S3 those first read the object's ACL, which
+ * the runner's key may not be allowed to do, so the export must never need them.
+ *
+ * @param array<string, string> $files
+ * @param array<string, int> $cutReads paths whose download comes back this many bytes short
+ */
+function memoryDisk(array &$files, array &$cutReads): \Illuminate\Filesystem\FilesystemAdapter
+{
+    $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+    $disk->shouldReceive('put')->andReturnUsing(function (string $path, mixed $contents) use (&$files): bool {
+        $files[$path] = is_resource($contents) ? stream_get_contents($contents) : (string) $contents;
+
+        return true;
+    });
+    $disk->shouldReceive('readStream')->andReturnUsing(function (string $path) use (&$files, &$cutReads) {
+        if (! isset($files[$path])) {
+            return null;
+        }
+        $stream = fopen('php://temp', 'r+');
+        fwrite($stream, substr($files[$path], 0, strlen($files[$path]) - ($cutReads[$path] ?? 0)));
+        rewind($stream);
+
+        return $stream;
+    });
+    $disk->shouldReceive('size')->andReturnUsing(function (string $path) use (&$files): int {
+        return strlen($files[$path]);
+    });
+    $disk->shouldReceive('exists')->andReturnUsing(function (string $path) use (&$files): bool {
+        return isset($files[$path]);
+    });
+    $disk->shouldNotReceive('copy', 'move');
+    $disk->shouldReceive('delete')->andReturnUsing(function (mixed $paths) use (&$files): bool {
+        foreach ((array) $paths as $path) {
+            unset($files[$path]);
+        }
+
+        return true;
+    });
+    $disk->shouldReceive('deleteDirectory')->andReturnUsing(function (string $directory) use (&$files): bool {
+        foreach (array_keys($files) as $path) {
+            if (str_starts_with($path, $directory.'/')) {
+                unset($files[$path]);
+            }
+        }
+
+        return true;
+    });
+
+    return $disk;
+}
+
+/**
+ * Disk (in memory), run store, log and a dispatcher that keeps the queued steps, for a request made in several steps.
+ *
+ * @param array<string, string> $files
+ * @param list<BuildProspectList> $dispatched
+ * @param array<string, int> $cutReads
+ * @return array{0: CacheRepository, 1: \Mockery\MockInterface}
+ */
+function stepJobFixtures(array &$files, array &$dispatched, array &$cutReads = []): array
+{
+    $cache = new CacheRepository(new ArrayStore());
+    $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+    $storage->shouldReceive('disk')->with('fixture')->andReturn(memoryDisk($files, $cutReads));
+    Storage::swap($storage);
+    $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+    $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+    Cache::swap($cacheManager);
+    $logger = Mockery::spy(\Psr\Log\LoggerInterface::class);
+    Log::swap($logger);
+    $dispatcher = Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class);
+    $dispatcher->shouldReceive('dispatch')->andReturnUsing(function (object $job) use (&$dispatched): void {
+        $dispatched[] = $job;
+    });
+    Container::getInstance()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, $dispatcher);
+
+    return [$cache, $logger];
+}
+
+/** @return list<list<string>> the CSV rows of a stored file, header first */
+function storedCsv(string $contents): array
+{
+    return array_map(static fn (string $line): array => str_getcsv($line, ',', '"', ''), explode("\r\n", rtrim($contents, "\r\n")));
+}
+
+test('a file that reaches its time limit goes on into the same file, with one history row, one campaign ID and one report', function (?int $rowsPerFile): void {
     config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
     $prospects = prospectsThatRunOutOfTime($this->connection, 'time limit');
     $previousApplication = Facade::getFacadeApplication();
     Facade::setFacadeApplication(Container::getInstance());
     Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
     try {
-        [$cache, $logger] = exportJobFixtures();
+        $files = [];
         $dispatched = [];
-        $dispatcher = Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class);
-        $dispatcher->shouldReceive('dispatch')->once()->andReturnUsing(function (object $job) use (&$dispatched): void {
-            $dispatched[] = $job;
-        });
-        Container::getInstance()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, $dispatcher);
+        [$cache, $logger] = stepJobFixtures($files, $dispatched);
 
         $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
-        expect(ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null))->toBeTrue();
-        $cache->put($key, ['id' => 'export', 'status' => 'pending', 'campaign' => null]);
-        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4))->handle($prospects);
+        $columns = ['campaign_id', 'full_name'];
+        expect(ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], $columns, 4, $rowsPerFile))->toBeTrue();
+        $run = ['id' => 'export', 'kind' => 'export', 'status' => 'pending', 'campaign' => null];
+        $cache->put($key, $run);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], $columns, '2026-12-08', 4, rowsPerFile: $rowsPerFile))->handle($prospects);
 
-        // This part is finished with what it made and names the part that goes on.
-        $run = $cache->get($key);
-        expect($run['status'])->toBe('completed')
-            ->and($run['count'])->toBe(2)
-            ->and($run['export_summary']['stopped_early'])->toBe(['reason' => 'time_limit', 'rows_asked' => 4])
-            ->and($run['export_summary']['continued_by'])->toBe(2)
+        // After the first step the request is still being made: the same run, the same history row, nothing to download yet.
+        $rows = $this->connection->table('prospect_list_exports')->get();
+        expect($cache->get($key))->toBe($run)
+            ->and($rows)->toHaveCount(1)
+            ->and([$rows[0]->status, $rows[0]->active_slot, (int) $rows[0]->rows_written, (int) $rows[0]->row_limit])->toBe(['running', 'export', 2, 4])
+            // The row keeps the first step's totals to end with, but the page sees no report or download until the end.
+            ->and([(int) $rows[0]->row_count, json_decode($rows[0]->summary, true)['stopped_early']])->toBe([2, ['reason' => 'time_limit', 'rows_asked' => 4]])
+            ->and(ProspectListExports::history('lendingtower', 1, 25)['data'][0])->toMatchArray(['status' => 'running', 'rows_written' => 2, 'row_count' => null, 'summary' => null, 'files' => []])
+            ->and(ProspectListExports::active()?->run_id)->toBe('export')
             ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(2);
 
-        // The slot went straight to the next part, which asks only for the rows still missing.
-        $rows = $this->connection->table('prospect_list_exports')->orderBy('id')->get();
-        expect($rows)->toHaveCount(2)
-            ->and([$rows[0]->status, $rows[0]->active_slot, json_decode($rows[0]->summary, true)['continued_by']])->toBe(['completed', null, 2])
-            ->and([$rows[1]->status, $rows[1]->active_slot, (int) $rows[1]->row_limit, $rows[1]->filters, $rows[1]->columns])
-            ->toBe(['running', 'export', 2, '[]', '["full_name"]'])
-            ->and(ProspectListExports::active()?->id)->toBe($rows[1]->id);
-
+        // The next step is the same export: same key and run, only the rows still missing, and what the first step made.
         expect($dispatched)->toHaveCount(1);
         $next = $dispatched[0];
         expect($next)->toBeInstanceOf(BuildProspectList::class)
-            ->and($next->rowLimit)->toBe(2)
-            ->and($next->continuation)->toBe(['exported_before' => '2026-12-08', 'part' => 2, 'continues' => 1, 'requested' => 4])
-            ->and($next->key)->toBe(ProspectListRuns::key('lendingtower', 'actor', $next->id))
-            ->and($next->key)->toBe($rows[1]->export_key)
-            ->and($cache->get($next->key))->toMatchArray([
-                'id' => $next->id, 'kind' => 'export', 'status' => 'pending', 'row_limit' => 2, 'as_of' => '2026-12-08', 'continues_run' => 'export',
-            ]);
-        $logger->shouldHaveReceived('info')->withArgs(static fn (string $message, array $context = []): bool => $message === 'Prospect list export continues in a new part.'
-            && $context['part'] === 2 && $context['rows_left'] === 2)->once();
+            ->and([$next->key, $next->id, $next->rowLimit, $next->rowsPerFile])->toBe([$key, 'export', 2, $rowsPerFile])
+            ->and($next->continuation)->toMatchArray(['exported_before' => '2026-12-08', 'part' => 2, 'requested' => 4])
+            ->and($next->continuation['so_far'])->toMatchArray(['rows' => 2, 'files' => $rowsPerFile === null ? 1 : 2])
+            ->and($next->continuation['so_far']['report']['rows'])->toBe(2)
+            ->and($next->continuation['so_far']['summary'])->not->toHaveKey('stopped_early');
+        $logger->shouldHaveReceived('info')->withArgs(static fn (string $message, array $context = []): bool => $message === 'Prospect list export goes on in its next step.'
+            && $context['step'] === 2 && $context['rows_in_file'] === 2 && $context['rows_left'] === 2)->once();
+        $campaignId = ProspectListExportFiles::find($key, 1);
 
-        // The next part skips everyone marked as sent since the first part, and says which part it is when it ends.
-        $nextRun = $cache->get($next->key);
+        // The next step adds its rows to the same file and finishes the request. Had the first step dropped three numbers
+        // on the screening lists (two of them on the DNC list), the one report still counts them.
+        $next->continuation['so_far']['summary']['tcpa_scrub'] = ['matched' => 3, 'invalid_phone' => 0, 'federal_dnc' => 2];
         Carbon::setTestNow(Carbon::parse('2026-12-08 12:00:00', 'America/Los_Angeles'));
         $next->handle($this->prospects);
-        expect($cache->get($next->key)['export_summary'])->toMatchArray(['part' => 2, 'continues' => 1])
-            ->and($cache->get($next->key)['export_summary'])->not->toHaveKey('continued_by')
-            ->and($nextRun['status'])->toBe('pending')
+
+        $finished = $cache->get($key);
+        $rows = $this->connection->table('prospect_list_exports')->get();
+        $summary = json_decode($rows[0]->summary, true);
+        expect($dispatched)->toHaveCount(1)
+            ->and($finished['status'])->toBe('completed')
+            ->and($finished['count'])->toBe(4)
+            ->and($finished['export_summary'])->not->toHaveKey('stopped_early')
+            ->and($finished['export_summary']['fields'])->toBe([
+                ['id' => 'campaign_id', 'label' => 'campaign_id', 'present' => 4], ['id' => 'full_name', 'label' => 'Full Name', 'present' => 4],
+            ])
+            ->and($rows)->toHaveCount(1)
+            ->and([$rows[0]->status, $rows[0]->active_slot, (int) $rows[0]->row_count, (int) $rows[0]->rows_written])->toBe(['completed', null, 4, 4])
             ->and(ProspectListExports::active())->toBeNull()
-            ->and($this->connection->table('prospect_list_exports')->where('id', 2)->value('status'))->toBe('completed');
+            // One report for the whole file.
+            ->and($summary['report']['net_new'] + $summary['report']['non_net_new'])->toBe(4)
+            ->and([$summary['report']['litigator_drop_offs'], $summary['report']['dnc_drop_offs']])->toBe([1, 2])
+            ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(4);
+
+        $history = ProspectListExports::history('lendingtower', 1, 25)['data'];
+        if ($rowsPerFile === null) {
+            // One file: one header, the rows of both steps, one campaign ID and one list of the people in it.
+            $csv = storedCsv($files[ProspectListRuns::artifact($key)]);
+            $membership = explode("\n", trim($files[ProspectListRuns::membershipDirectory($key).'/'.$campaignId.'.ids']));
+            expect($history)->toHaveCount(1)
+                ->and($history[0]['files'])->toBe([['part' => 1, 'campaign_id' => $campaignId, 'rows' => 4]])
+                ->and($csv)->toHaveCount(5)
+                ->and($csv[0])->toBe(['campaign_id', 'Full Name'])
+                ->and(array_column(array_slice($csv, 1), 0))->toBe([$campaignId, $campaignId, $campaignId, $campaignId])
+                ->and($membership)->toHaveCount(4)
+                ->and(array_unique($membership))->toHaveCount(4)
+                ->and($this->connection->table('prospect_list_export_files')->count())->toBe(1);
+        } else {
+            // A split file goes on in new parts; the parts the first step made stay as they were.
+            expect(array_column($history[0]['files'], 'part'))->toBe([1, 2, 3, 4])
+                ->and(array_column($history[0]['files'], 'rows'))->toBe([1, 1, 1, 1])
+                ->and(array_unique(array_column($history[0]['files'], 'campaign_id')))->toHaveCount(4)
+                ->and(ProspectListExportFiles::find($key, 1))->toBe($campaignId);
+            foreach ($history[0]['files'] as $part) {
+                $csv = storedCsv($files[ProspectListRuns::artifact($key, $part['part'])]);
+                expect($csv)->toHaveCount(2)
+                    ->and($csv[1][0])->toBe($part['campaign_id']);
+            }
+        }
+        // No backup copy is left behind.
+        expect(array_filter(array_keys($files), static fn (string $path): bool => str_ends_with($path, ProspectListCsvFiles::BACKUP_SUFFIX)))->toBe([]);
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+})->with(['one file' => [null], 'split into files of one row' => [1]]);
+
+test('a later step that fails leaves the file as the steps before made it and ends the request with their rows', function (string $failure): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        $files = [];
+        $dispatched = [];
+        $cutReads = [];
+        [$cache, $logger] = stepJobFixtures($files, $dispatched, $cutReads);
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null);
+        $cache->put($key, ['id' => 'export', 'kind' => 'export', 'status' => 'pending', 'campaign' => null]);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4))
+            ->handle(prospectsThatRunOutOfTime($this->connection, 'time limit'));
+        $firstStep = $files[ProspectListRuns::artifact($key)];
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        $next = $dispatched[0];
+
+        Carbon::setTestNow(Carbon::parse('2026-12-08 12:00:00', 'America/Los_Angeles'));
+        if ($failure === 'marking as sent fails') {
+            // The step stores the longer file, then cannot mark its people as sent: the step is undone.
+            $failing = new class($this->connection) extends ProspectListRepository {
+                public function __construct(private SQLiteConnection $database) {}
+
+                protected function connection(): ConnectionInterface
+                {
+                    return $this->database;
+                }
+
+                public function stamp(iterable $prospectIdBatches, Carbon $asOf): void
+                {
+                    throw new RuntimeException('stamp failed');
+                }
+            };
+            $error = null;
+            try {
+                $next->handle($failing);
+            } catch (RuntimeException $caught) {
+                $error = $caught;
+            }
+            expect($error?->getMessage())->toBe('stamp failed');
+        } elseif ($failure === 'the file is not read in full') {
+            // The download of the file so far comes back short: adding to it would lose rows already marked as sent.
+            $cutReads[ProspectListRuns::artifact($key)] = 10;
+            $error = null;
+            try {
+                $next->handle($this->prospects);
+            } catch (RuntimeException $caught) {
+                $error = $caught;
+            }
+            expect($error?->getMessage())->toContain('not read in full');
+            $cutReads = [];
+        } else {
+            // The worker stopped the step after it stored the longer file: only its backup tells what the steps before made.
+            $path = ProspectListRuns::artifact($key);
+            $files[$path.ProspectListCsvFiles::BACKUP_SUFFIX] = $files[$path];
+            $files[$path] .= "\"Someone Else\"\r\n";
+            ProspectListExportFiles::recordRows($key, 1, 3);
+            $error = new \Illuminate\Queue\TimeoutExceededException('timed out');
+        }
+        $next->failed($error);
+
+        $rows = $this->connection->table('prospect_list_exports')->get();
+        $summary = json_decode($rows[0]->summary, true);
+        expect($files[ProspectListRuns::artifact($key)])->toBe($firstStep)
+            ->and(array_filter(array_keys($files), static fn (string $path): bool => str_ends_with($path, ProspectListCsvFiles::BACKUP_SUFFIX)))->toBe([])
+            ->and($rows)->toHaveCount(1)
+            ->and([$rows[0]->status, $rows[0]->active_slot, (int) $rows[0]->row_count])->toBe(['completed', null, 2])
+            ->and($summary['stopped_early'])->toBe(['reason' => $failure === 'the worker stops the step' ? 'time_limit' : 'error', 'rows_asked' => 4])
+            ->and($summary['report']['net_new'] + $summary['report']['non_net_new'])->toBe(2)
+            ->and(ProspectListExports::history('lendingtower', 1, 25)['data'][0]['files'])->toBe([['part' => 1, 'campaign_id' => $campaignId, 'rows' => 2]])
+            ->and($cache->get($key))->toMatchArray(['status' => 'completed', 'count' => 2, 'file_count' => 1])
+            ->and(ProspectListExports::active())->toBeNull();
+        $logger->shouldHaveReceived('warning')->withArgs(static fn (string $message, array $context = []): bool => str_contains($message, 'keeps the rows of the steps before')
+            && $context['rows'] === 2)->once();
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+})->with(['marking as sent fails', 'the file is not read in full', 'the worker stops the step']);
+
+test('a next step that waits too long in the queue ends the file with the rows of the steps before, never as failed', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        $files = [];
+        $dispatched = [];
+        [$cache] = stepJobFixtures($files, $dispatched);
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null);
+        $cache->put($key, ['id' => 'export', 'kind' => 'export', 'status' => 'pending', 'campaign' => null]);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4))
+            ->handle(prospectsThatRunOutOfTime($this->connection, 'time limit'));
+        $firstStep = $files[ProspectListRuns::artifact($key)];
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        $stepEnded = Carbon::now('UTC');
+
+        // Behind an SMS job on the same queue for longer than the usual half hour, it still counts as being made.
+        Carbon::setTestNow($stepEnded->copy()->addSeconds(ProspectListExports::STALE_AFTER_SECONDS + 60));
+        expect(ProspectListExports::active()?->status)->toBe('running');
+
+        // Past the longest wait it ends with the first step's rows, downloadable, instead of failing.
+        Carbon::setTestNow($stepEnded->copy()->addSeconds(ProspectListExports::STEP_WAIT_SECONDS + 60));
+        expect(ProspectListExports::active())->toBeNull();
+        $entry = ProspectListExports::history('lendingtower', 1, 25)['data'][0];
+        expect($entry)->toMatchArray(['status' => 'completed', 'row_count' => 2, 'files' => [['part' => 1, 'campaign_id' => $campaignId, 'rows' => 2]]])
+            ->and($entry['summary']['stopped_early'])->toBe(['reason' => 'time_limit', 'rows_asked' => 4]);
+
+        // When the step finally runs, it adds nothing and the run ends as the row did.
+        $dispatched[0]->handle($this->prospects);
+        expect($files[ProspectListRuns::artifact($key)])->toBe($firstStep)
+            ->and($dispatched)->toHaveCount(1)
+            ->and($cache->get($key))->toMatchArray(['status' => 'completed', 'count' => 2, 'file_count' => 1])
+            ->and($cache->get($key)['export_summary']['stopped_early'])->toBe(['reason' => 'time_limit', 'rows_asked' => 4])
+            ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(2);
     } finally {
         Carbon::setTestNow();
         foreach (['cache', 'filesystem', 'log'] as $accessor) {
@@ -1918,7 +2172,7 @@ test('an export does not go on after a database stop, without export history, or
         $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
         ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 4, null);
         $cache->put($key, ['id' => 'export', 'status' => 'pending', 'campaign' => null]);
-        $continuation = $scenario === 'last part' ? ['exported_before' => '2026-12-07', 'part' => BuildProspectList::MAX_PARTS, 'continues' => 9, 'requested' => 100] : null;
+        $continuation = $scenario === 'last part' ? ['exported_before' => '2026-12-07', 'part' => BuildProspectList::MAX_PARTS, 'requested' => 100] : null;
         (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], ['full_name'], '2026-12-08', 4, continuation: $continuation))->handle($prospects);
 
         $summary = $cache->get($key)['export_summary'];

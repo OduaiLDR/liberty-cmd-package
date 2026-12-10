@@ -23,7 +23,6 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
@@ -37,10 +36,14 @@ final class BuildProspectList implements ShouldQueue
     /** An export stops reading this long before its time limit, to upload the rows made and mark them as sent. */
     public const EXPORT_FINISH_MARGIN_SECONDS = 900;
 
-    /** A request that keeps reaching the time limit is made in at most this many parts. */
+    /** A request that keeps reaching the time limit is made in at most this many steps, all into the same file. */
     public const MAX_PARTS = 20;
 
-    /** @var array{key: string, id: string, run: array<string, mixed>, continuation: array{exported_before: string, part: int, continues: int, requested: int}}|null */
+    /**
+     * The next step of this request, with the result to finish it with when that step cannot be queued.
+     *
+     * @var array{row_limit: int, continuation: array<string, mixed>, fallback: array<string, mixed>}|null
+     */
     private ?array $next = null;
 
     public int $tries = 1;
@@ -59,10 +62,13 @@ final class BuildProspectList implements ShouldQueue
         public bool $requireTcpaScrub = false,
         public ?int $rowsPerFile = null,
         /**
-         * Set on the later parts of a request that reached its time limit: the first part's stamp date (people marked
-         * as sent on or after it are skipped), this part's number, the export it continues and the rows asked in all.
+         * Set on the later steps of a request that reached its time limit. Every step works on the same export (its
+         * key, history row, file and campaign ID), so the page shows one file with one report (Monther, Dec 10, 2026:
+         * "make sure when make the 200k to show one file in the history and the report one report for this file").
+         * Holds the first step's stamp date (people marked as sent on or after it are skipped), this step's number,
+         * the rows asked in all and what the steps before made: rows, files, the summary and the report counts.
          *
-         * @var array{exported_before: string, part: int, continues: int, requested: int}|null
+         * @var array{exported_before: string, part: int, requested: int, so_far?: array{rows: int, files: int, summary: array<string, mixed>, report: array<string, mixed>|null}}|null
          */
         public ?array $continuation = null,
     ) {
@@ -77,6 +83,17 @@ final class BuildProspectList implements ShouldQueue
             $run = $store->get($this->key);
             if (! is_array($run) || $run['status'] !== 'pending') {
                 return;
+            }
+            $before = $this->continuation['so_far'] ?? null;
+            if ($this->columns !== null && $before !== null) {
+                if (! ProspectListExports::isRunning($this->key)) {
+                    // The request ended while this step waited in the queue (it waited too long): it keeps what the steps
+                    // before made, and this step does nothing.
+                    $store->put($this->key, [...$run, ...$this->stepsBeforeResult($before, 'time_limit'), 'status' => 'completed'], ProspectListRuns::RETENTION_SECONDS);
+
+                    return;
+                }
+                ProspectListExports::heartbeat($this->key);
             }
 
             $asOf = Carbon::parse($this->asOfDate, 'America/Los_Angeles');
@@ -104,10 +121,11 @@ final class BuildProspectList implements ShouldQueue
                 $result = $this->export($prospects, $asOf, false, $run['campaign'] ?? null);
             }
 
-            $store->put($this->key, [...$run, ...$result, 'status' => 'completed'], ProspectListRuns::RETENTION_SECONDS);
-            // Queued only now, after the shared export lock is free, so the next part never waits on this one.
-            $this->startNextPart($store);
+            // A request that goes on stays pending under the same key until its last step; this refreshes its time to live.
+            $store->put($this->key, $this->next === null ? [...$run, ...$result, 'status' => 'completed'] : $run, ProspectListRuns::RETENTION_SECONDS);
         });
+        // Queued only now, after this step's locks are free, so the next step never finds them held.
+        $this->startNextStep($store);
     }
 
     /** @return array{count: int, file_count: int, rows_per_file: int|null, export_summary: array{fields: list<array{id: string, label: string, present: int}>, states: array<string, int>, invalid_mobile?: int, no_mailer_id?: int, missing_mailer_id?: int, tcpa_scrub?: array{matched: int, invalid_phone: int, federal_dnc?: int, outside_area_codes?: int}, report: array<string, int|float|string|null>|null}} */
@@ -122,12 +140,17 @@ final class BuildProspectList implements ShouldQueue
         if (! in_array('phone', $queryColumns, true)) {
             $queryColumns[] = 'phone';
         }
-        $scrubSummary = ['matched' => 0, 'invalid_phone' => 0];
+        // A later step goes on from what the steps before made, so the file and its report cover the whole request.
+        $before = $this->continuation['so_far'] ?? null;
+        $beforeSummary = $before['summary'] ?? [];
+        $rowsBefore = $before['rows'] ?? 0;
+        $scrubSummary = $beforeSummary['tcpa_scrub'] ?? ['matched' => 0, 'invalid_phone' => 0];
         $idStream = null;
+        // The rows this step made; the file holds $rowsBefore more.
         $count = 0;
-        $invalidMobile = 0;
-        $noMailerId = 0;
-        $existingContacts = 0;
+        $invalidMobile = $beforeSummary['invalid_mobile'] ?? 0;
+        $noMailerId = $beforeSummary['no_mailer_id'] ?? 0;
+        $existingContacts = $beforeSummary['existing_contacts'] ?? 0;
         $definitions = ProspectListFields::columns();
         $headers = $campaign === null ? array_map(ProspectListFields::csvHeader(...), $columns) : $columns;
         $campaignIndex = array_search('campaign_id', $columns, true);
@@ -136,7 +159,7 @@ final class BuildProspectList implements ShouldQueue
         $files = new ProspectListCsvFiles(
             Storage::disk(config('prospect-list-builder.disk')), $this->key, $headers, $rowsPerFile,
             mailerId: $campaign['mailer_id'] ?? null, campaignColumnIndex: $campaignIndex === false ? null : $campaignIndex,
-            quoteAll: true,
+            quoteAll: true, resume: $before === null ? null : ['files' => $before['files'], 'rows' => $before['rows']],
         );
         $useExistingMailerIds = $campaign !== null && ! isset($campaign['mailer_id']);
         // A list with the External ID column gets an ID on every row, as the campaign file does (Monther, Dec 7, 2026:
@@ -144,7 +167,12 @@ final class BuildProspectList implements ShouldQueue
         $requireListedMailerId = $campaign === null && in_array('external_system_id', $columns, true);
         $mobileIndex = $campaign === null ? array_search('mobile_number', $columns, true) : false;
         $present = array_fill_keys($columns, 0);
-        $states = [];
+        foreach ($beforeSummary['fields'] ?? [] as $field) {
+            if (array_key_exists($field['id'], $present)) {
+                $present[$field['id']] = $field['present'];
+            }
+        }
+        $states = $beforeSummary['states'] ?? [];
         $stateIndex = array_search($campaign === null ? 'state' : 'state_code', $columns, true);
         if ($stateIndex === false && $campaign === null) {
             $stateIndex = array_search('state_code', $columns, true);
@@ -160,8 +188,12 @@ final class BuildProspectList implements ShouldQueue
             $readCap = max($target, min($readCap, $maxScreened));
         }
         $offered = 0;
-        $history = $target <= ProspectListRepository::HISTORY_MAX_ROWS;
-        $report = new ProspectListReport($history ? $prospects->latestTuFileDate() : null, now('America/Los_Angeles')->toDateString());
+        // Every step of one request reads in the same order: by the rows asked in all, not by what is still missing.
+        $requested = $this->continuation['requested'] ?? $target;
+        $history = $requested <= ProspectListRepository::HISTORY_MAX_ROWS;
+        $report = isset($before['report'])
+            ? ProspectListReport::fromState($before['report'])
+            : new ProspectListReport($history ? $prospects->latestTuFileDate() : null, now('America/Los_Angeles')->toDateString());
         // Why the export ended before its row count, when it did: the rows made until then are kept (Monther, Dec 8, 2026).
         $stoppedEarly = null;
         $readUntil = Carbon::now()->getTimestamp() + max(0, $this->timeout - self::EXPORT_FINISH_MARGIN_SECONDS);
@@ -172,7 +204,7 @@ final class BuildProspectList implements ShouldQueue
             }
             try {
                 $prospects->eachBatch($this->filters, $queryColumns, $asOf, $target,
-                    function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $requireListedMailerId, $mobileIndex, $prospects, $readCap, $report, $readUntil, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId, &$existingContacts, &$stoppedEarly): int|false {
+                    function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $requireListedMailerId, $mobileIndex, $prospects, $readCap, $report, $readUntil, $rowsBefore, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId, &$existingContacts, &$stoppedEarly): int|false {
                         if ($offered >= $readCap) {
                             return false;
                         }
@@ -247,7 +279,7 @@ final class BuildProspectList implements ShouldQueue
                         if ($writtenIds !== [] && is_resource($idStream)) {
                             $this->writeRow($idStream, $writtenIds);
                         }
-                        ProspectListExports::progress($this->key, $count);
+                        ProspectListExports::progress($this->key, $rowsBefore + $count);
 
                         return count($writtenIds);
                     }, $history, $this->continuation['exported_before'] ?? null);
@@ -255,13 +287,13 @@ final class BuildProspectList implements ShouldQueue
                 // Dec 8, 2026: a database timeout stopped a 100k file after 56 minutes and threw away 43,561 screened rows,
                 // with their vendor credits. Rows already written stay: the file is finished with them and marked as stopped
                 // early, and another file can be made for the rest. Nothing made yet, or any other error, still fails the export.
-                if ($count === 0 || ! self::keepsRowsMade($error)) {
+                if ($rowsBefore + $count === 0 || ! self::keepsRowsMade($error)) {
                     throw $error;
                 }
                 $stoppedEarly = $error instanceof TcpaScrubUnavailable ? 'tcpa_scrub' : 'database';
                 // The class and code only: a database error message can carry the phone numbers of its query.
                 Log::warning('Prospect list export stopped early; keeping the rows already made.', [
-                    'export_key' => $this->key, 'rows' => $count, 'row_limit' => $target, 'reason' => $stoppedEarly,
+                    'export_key' => $this->key, 'rows' => $rowsBefore + $count, 'row_limit' => $requested, 'reason' => $stoppedEarly,
                     'error' => $error::class, 'code' => $error->getCode(),
                 ]);
             }
@@ -286,8 +318,10 @@ final class BuildProspectList implements ShouldQueue
             }
         }
 
+        // Everything below counts the whole file: the steps before and this one.
+        $total = $rowsBefore + $count;
         if ($campaignIndex !== false) {
-            $present['campaign_id'] = $count;
+            $present['campaign_id'] = $total;
         }
         $summary = [
             'fields' => array_map(static fn (string $id, string $label): array => [
@@ -296,7 +330,7 @@ final class BuildProspectList implements ShouldQueue
             'states' => $states,
             'existing_contacts' => $existingContacts,
         ];
-        if ($scrubber !== null) {
+        if ($scrubber !== null || isset($beforeSummary['tcpa_scrub'])) {
             $summary['tcpa_scrub'] = $scrubSummary;
         }
         if ($campaign !== null || $mobileIndex !== false) {
@@ -306,21 +340,15 @@ final class BuildProspectList implements ShouldQueue
             $summary['no_mailer_id'] = $noMailerId;
         }
         if (isset($present['external_system_id'])) {
-            $summary['missing_mailer_id'] = $count - $present['external_system_id'];
+            $summary['missing_mailer_id'] = $total - $present['external_system_id'];
         }
         $summary['report'] = $history ? $report->summary($summary['tcpa_scrub'] ?? null) : null;
-        if ($stoppedEarly !== null) {
-            $summary['stopped_early'] = ['reason' => $stoppedEarly, 'rows_asked' => $target];
-        }
-        if ($this->continuation !== null) {
-            $summary['part'] = $this->continuation['part'];
-            $summary['continues'] = $this->continuation['continues'];
-        }
 
         Log::info('Prospect list exported.', [
             'id' => $this->id, 'tenant' => $this->tenant, 'actor' => $this->actor, 'export_key' => $this->key,
             'filter_keys' => array_keys($this->filters), 'field_filters' => array_keys($this->filters['fields'] ?? []),
             'columns' => $columns, 'row_limit' => $this->rowLimit ?? null, 'count' => $count,
+            'step' => $this->continuation['part'] ?? 1, 'rows_in_file' => $total,
             'tcpa_scrub' => $summary['tcpa_scrub'] ?? null,
             'invalid_mobile' => $summary['invalid_mobile'] ?? null,
             'no_mailer_id' => $summary['no_mailer_id'] ?? null,
@@ -332,103 +360,95 @@ final class BuildProspectList implements ShouldQueue
         ]);
 
         arsort($summary['states']);
-        // A request that reached the time limit goes on in a new part with the rows still missing (Monther, Dec 8, 2026:
-        // "dont stop even when put 500k file"). A stop on a database or screening failure is left for the user to decide.
+        $result = ['count' => $total, 'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile, 'export_summary' => $summary];
+        $stopped = $result;
+        if ($stoppedEarly !== null) {
+            $stopped['export_summary']['stopped_early'] = ['reason' => $stoppedEarly, 'rows_asked' => $requested];
+        }
+        // A request that reached the time limit goes on in a next step with the rows still missing (Monther, Dec 8, 2026:
+        // "dont stop even when put 500k file"), into the same file. A stop on a database or screening failure is left for
+        // the user to decide.
         $this->next = $stoppedEarly === 'time_limit' && $count < $target
-            ? $this->planNextPart($stamp, $target - $count, $stampedOn->toDateString(), $campaign)
+            ? $this->planNextStep($stamp, $target - $count, $stampedOn->toDateString(), $requested, [
+                'rows' => $total, 'files' => $fileCount, 'summary' => $summary, 'report' => $history ? $report->state() : null,
+            ])
             : null;
         if ($this->next === null) {
-            ProspectListExports::complete($this->key, $count, $fileCount, $summary);
+            ProspectListExports::complete($this->key, $total, $fileCount, $stopped['export_summary']);
         } else {
-            try {
-                // One step for both rows, so no other file can start between the parts.
-                [$exportId, $nextExportId] = ProspectListExports::completeAndContinue($this->key, $count, $fileCount, $summary,
-                    $this->next['key'], $this->next['id'], $this->tenant, $this->actor, $this->filters, $columns, $target - $count, $rowsPerFile);
-                $this->next['continuation']['continues'] = $exportId;
-                $summary['continued_by'] = $nextExportId;
-            } catch (Throwable $error) {
-                // The step was undone; this part's file is finished either way, so it ends as stopped early.
-                Log::warning('Prospect list export not continued: the next part could not take over.', [
-                    'export_key' => $this->key, 'rows_left' => $target - $count, 'error' => $error::class,
-                ]);
-                $this->next = null;
-                ProspectListExports::complete($this->key, $count, $fileCount, $summary);
-            }
+            // The row keeps running with this step's totals, to end with if the next step never comes.
+            ProspectListExports::checkpoint($this->key, $total, $fileCount, $stopped['export_summary']);
+            // Used only when the next step cannot be queued: then the request ends here with what it has.
+            $this->next['fallback'] = $stopped;
+        }
+        try {
+            $files->commit();
+        } catch (Throwable $cleanupError) {
+            // Only a backup copy is left behind; the file itself is complete.
+            report($cleanupError);
         }
 
-        return ['count' => $count, 'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile, 'export_summary' => $summary];
+        return $stopped;
     }
 
     /**
-     * The run and job of the next part, or null when the request ends here.
+     * The next step of this request, or null when the request ends here.
      *
-     * @return array{key: string, id: string, run: array<string, mixed>, continuation: array{exported_before: string, part: int, continues: int, requested: int}}|null
+     * @param array{rows: int, files: int, summary: array<string, mixed>, report: array<string, mixed>|null} $soFar
+     * @return array{row_limit: int, continuation: array<string, mixed>, fallback: array<string, mixed>}|null
      */
-    private function planNextPart(bool $stamp, int $remaining, string $stampedOn, ?array $campaign): ?array
+    private function planNextStep(bool $stamp, int $remaining, string $stampedOn, int $requested, array $soFar): ?array
     {
         if (! $stamp) {
-            // Without export history the people of this part would not be marked as sent, and the next part would repeat them.
+            // Without export history the people of this step would not be marked as sent, and the next step would repeat them.
             Log::info('Prospect list export not continued: export history is off.', ['export_key' => $this->key, 'rows_left' => $remaining]);
 
             return null;
         }
-        $part = ($this->continuation['part'] ?? 1) + 1;
-        if ($part > self::MAX_PARTS) {
+        $step = ($this->continuation['part'] ?? 1) + 1;
+        if ($step > self::MAX_PARTS) {
             Log::warning('Prospect list export not continued: the request reached its last part.', [
                 'export_key' => $this->key, 'parts' => self::MAX_PARTS, 'rows_left' => $remaining,
             ]);
 
             return null;
         }
-        $id = strtolower((string) Str::uuid());
 
         return [
-            'key' => ProspectListRuns::key($this->tenant, $this->actor, $id),
-            'id' => $id,
-            // The same shape the controller gives a new export.
-            'run' => [
-                'id' => $id,
-                'kind' => 'export',
-                'status' => 'pending',
-                'count_stage' => null,
-                'filter_hash' => ProspectListRuns::fingerprint($this->filters),
-                'columns' => $this->columns,
-                'row_limit' => $remaining,
-                'rows_per_file' => $this->rowsPerFile,
-                'campaign' => $campaign,
-                'as_of' => $this->asOfDate,
-                'continues_run' => $this->id,
-            ],
+            'row_limit' => $remaining,
             'continuation' => [
-                // Every later part skips the people of all parts before it, also when the user chose no suppression.
+                // Every later step skips the people of all steps before it, also when the user chose no suppression.
                 'exported_before' => $this->continuation['exported_before'] ?? $stampedOn,
-                'part' => $part,
-                'continues' => 0,
-                'requested' => $this->continuation['requested'] ?? ($this->rowLimit ?? $remaining),
+                'part' => $step,
+                'requested' => $requested,
+                'so_far' => $soFar,
             ],
+            'fallback' => [],
         ];
     }
 
-    private function startNextPart(\Illuminate\Cache\Repository $store): void
+    /** Queues the next step under the same key, run and history row, so the page keeps showing one file. */
+    private function startNextStep(\Illuminate\Cache\Repository $store): void
     {
         if ($this->next === null) {
             return;
         }
-        ['key' => $key, 'id' => $id, 'run' => $run, 'continuation' => $continuation] = $this->next;
+        ['row_limit' => $rowsLeft, 'continuation' => $continuation, 'fallback' => $fallback] = $this->next;
         $this->next = null;
         try {
-            $store->put($key, $run, ProspectListRuns::RETENTION_SECONDS);
-            self::dispatch($key, $this->tenant, $this->actor, $id, $this->filters, $this->columns, $this->asOfDate,
-                $run['row_limit'], $this->requireTcpaScrub, $this->rowsPerFile, $continuation);
-            Log::info('Prospect list export continues in a new part.', [
-                'export_key' => $this->key, 'next_export_key' => $key, 'part' => $continuation['part'], 'rows_left' => $run['row_limit'],
+            self::dispatch($this->key, $this->tenant, $this->actor, $this->id, $this->filters, $this->columns, $this->asOfDate,
+                $rowsLeft, $this->requireTcpaScrub, $this->rowsPerFile, $continuation);
+            ProspectListExports::heartbeat($this->key);
+            Log::info('Prospect list export goes on in its next step.', [
+                'export_key' => $this->key, 'step' => $continuation['part'], 'rows_in_file' => $continuation['so_far']['rows'], 'rows_left' => $rowsLeft,
             ]);
         } catch (Throwable $error) {
-            // This part's file is finished and kept; only the next part could not be queued, so it frees the page.
-            ProspectListExports::fail($key, 'not_started');
-            $store->forget($key);
-            Log::error('Prospect list export could not start its next part.', [
-                'export_key' => $this->key, 'next_export_key' => $key, 'error' => $error::class,
+            // The file is finished with the rows made so far and the request ends with them; it frees the page.
+            ProspectListExports::complete($this->key, $fallback['count'], $fallback['file_count'], $fallback['export_summary']);
+            $run = $store->get($this->key);
+            $store->put($this->key, [...(is_array($run) ? $run : []), ...$fallback, 'status' => 'completed'], ProspectListRuns::RETENTION_SECONDS);
+            Log::error('Prospect list export could not start its next step.', [
+                'export_key' => $this->key, 'step' => $continuation['part'], 'error' => $error::class,
             ]);
         }
     }
@@ -457,6 +477,13 @@ final class BuildProspectList implements ShouldQueue
 
     public function failed(?Throwable $error): void
     {
+        $before = $this->continuation['so_far'] ?? null;
+        if ($this->columns !== null && $before !== null) {
+            // A later step never deletes the file: it holds the rows of the steps before.
+            $this->endWithStepsBefore($before, $error);
+
+            return;
+        }
         if ($this->columns !== null) {
             ProspectListExports::fail($this->key, $error instanceof TcpaScrubUnavailable ? 'tcpa_scrub' : null);
         }
@@ -478,5 +505,68 @@ final class BuildProspectList implements ShouldQueue
                 }
             }
         }
+    }
+
+    /**
+     * A later step failed. The steps before already screened their rows and marked them as sent, so the request ends
+     * with them, stopped early, instead of failing as a whole. Which file it ends with follows the export row: while
+     * the row still holds the totals of the steps before, the file goes back to what they made; once this step saved
+     * its own totals, the file is already this step's and only the leftover backup goes.
+     *
+     * @param array{rows: int, files: int, summary: array<string, mixed>, report: array<string, mixed>|null} $before
+     */
+    private function endWithStepsBefore(array $before, ?Throwable $error): void
+    {
+        $reason = match (true) {
+            $error instanceof TcpaScrubUnavailable => 'tcpa_scrub',
+            $error instanceof TimeoutExceededException => 'time_limit',
+            $error instanceof QueryException, $error instanceof \PDOException => 'database',
+            default => 'error',
+        };
+        $row = ProspectListExports::forKey($this->key);
+        $stepSaved = $row !== null && $row->row_count !== null && (int) $row->row_count !== $before['rows'];
+        $disk = Storage::disk(config('prospect-list-builder.disk'));
+        try {
+            if ($stepSaved) {
+                ProspectListCsvFiles::dropBackups($disk, $this->key);
+            } else {
+                ProspectListCsvFiles::restoreStep($disk, $this->key, $this->rowsPerFile ?? null, ['files' => $before['files'], 'rows' => $before['rows']]);
+            }
+        } catch (Throwable $restoreError) {
+            report($restoreError);
+        }
+        if ($stepSaved) {
+            $savedSummary = json_decode((string) $row->summary, true);
+            $result = ['count' => (int) $row->row_count, 'file_count' => (int) $row->file_count, 'rows_per_file' => $this->rowsPerFile ?? null,
+                'export_summary' => is_array($savedSummary) ? $savedSummary : null];
+        } else {
+            $result = $this->stepsBeforeResult($before, $reason);
+        }
+        ProspectListExports::completeIfRunning($this->key, $result['count'], $result['file_count'], $result['export_summary'] ?? []);
+        $store = ProspectListRuns::store();
+        $run = $store->get($this->key);
+        if (is_array($run) && $run['status'] === 'pending') {
+            $store->put($this->key, [...$run, ...$result, 'status' => 'completed'], ProspectListRuns::RETENTION_SECONDS);
+        }
+        Log::warning('Prospect list export step failed; the file keeps the rows of the steps before.', [
+            'export_key' => $this->key, 'step' => $this->continuation['part'] ?? null, 'rows' => $result['count'],
+            'reason' => $reason, 'error' => $error === null ? null : $error::class,
+        ]);
+    }
+
+    /**
+     * The request as the steps before this one left it, ended early for the given reason.
+     *
+     * @param array{rows: int, files: int, summary: array<string, mixed>, report: array<string, mixed>|null} $before
+     * @return array{count: int, file_count: int, rows_per_file: int|null, export_summary: array<string, mixed>}
+     */
+    private function stepsBeforeResult(array $before, string $reason): array
+    {
+        return [
+            'count' => $before['rows'],
+            'file_count' => $before['files'],
+            'rows_per_file' => $this->rowsPerFile ?? null,
+            'export_summary' => [...$before['summary'], 'stopped_early' => ['reason' => $reason, 'rows_asked' => $this->continuation['requested'] ?? $before['rows']]],
+        ];
     }
 }

@@ -30,6 +30,13 @@ final class ProspectListExports
      */
     public const STALE_AFTER_SECONDS = 1800;
 
+    /**
+     * Between two steps of one request nothing updates the row while the next step waits in the queue, which it shares
+     * with SMS jobs of up to 7000 seconds. A row with saved step totals is given that long before it counts as stopped,
+     * and then it ends with the rows of its finished steps instead of failing.
+     */
+    public const STEP_WAIT_SECONDS = 7000 + self::STALE_AFTER_SECONDS;
+
     /** False when another file is being made. */
     public static function start(string $key, string $runId, string $tenant, string $actor, array $filters, array $columns, int $rowLimit, ?int $rowsPerFile): bool
     {
@@ -84,25 +91,41 @@ final class ProspectListExports
     }
 
     /**
-     * Finishes one part of a request and starts the next in the same step, so no other file can start in between
-     * (a request that reached its time limit goes on in parts). The finished part names the next one in its summary.
+     * A step of a request made in several steps is done and the next one is queued: the row keeps running, with the
+     * totals so far saved on it (shown only once it ends), so it can end with them if the next step never comes.
      *
-     * @return array{0: int, 1: int} the finished and the new export id
+     * @param array<string, mixed> $summary the summary to end with, stopped early at the time limit
      */
-    public static function completeAndContinue(string $key, int $rowCount, int $fileCount, array $summary, string $nextKey, string $nextRunId,
-        string $tenant, string $actor, array $filters, array $columns, int $rowLimit, ?int $rowsPerFile): array
+    public static function checkpoint(string $key, int $rowCount, int $fileCount, array $summary): void
     {
-        return DB::transaction(static function () use ($key, $rowCount, $fileCount, $summary, $nextKey, $nextRunId, $tenant, $actor, $filters, $columns, $rowLimit, $rowsPerFile): array {
-            self::complete($key, $rowCount, $fileCount, $summary);
-            $exportId = (int) self::table()->where('export_key', $key)->value('id');
-            $nextId = (int) self::table()->insertGetId(self::runningRow($nextKey, $nextRunId, $tenant, $actor, $filters, $columns, $rowLimit, $rowsPerFile));
-            unset($summary['fields']);
-            self::table()->where('export_key', $key)->update([
-                'summary' => json_encode([...$summary, 'continued_by' => $nextId], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
-            ]);
+        unset($summary['fields']);
+        self::table()->where('export_key', $key)->where('status', self::RUNNING)->update([
+            'rows_written' => $rowCount,
+            'row_count' => $rowCount,
+            'file_count' => $fileCount,
+            'summary' => json_encode($summary, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
+            'updated_at' => self::now(),
+        ]);
+    }
 
-            return [$exportId, $nextId];
-        });
+    /** The export row, whatever its status. */
+    public static function forKey(string $key): ?object
+    {
+        return self::table()->where('export_key', $key)->first();
+    }
+
+    /** True while the export is still being made (a request made in several steps stays running until its last one). */
+    public static function isRunning(string $key): bool
+    {
+        return self::table()->where('export_key', $key)->where('status', self::RUNNING)->exists();
+    }
+
+    /** Ends a running export with what it has; an export that already ended stays as it is. */
+    public static function completeIfRunning(string $key, int $rowCount, int $fileCount, array $summary): void
+    {
+        if (self::isRunning($key)) {
+            self::complete($key, $rowCount, $fileCount, $summary);
+        }
     }
 
     public static function fail(string $key, ?string $reason): void
@@ -146,8 +169,10 @@ final class ProspectListExports
     /** @param list<object> $parts */
     public static function present(object $row, array $parts = []): array
     {
-        $summary = $row->summary === null ? null : json_decode((string) $row->summary, true);
         $status = (string) $row->status;
+        // A row still being made may hold the totals of its finished steps; they are not its report yet.
+        $running = $status === self::RUNNING;
+        $summary = $running || $row->summary === null ? null : json_decode((string) $row->summary, true);
 
         return [
             'id' => (int) $row->id,
@@ -159,8 +184,8 @@ final class ProspectListExports
             'row_limit' => (int) $row->row_limit,
             'rows_per_file' => $row->rows_per_file === null ? null : (int) $row->rows_per_file,
             'rows_written' => (int) $row->rows_written,
-            'row_count' => $row->row_count === null ? null : (int) $row->row_count,
-            'file_count' => $row->file_count === null ? null : (int) $row->file_count,
+            'row_count' => $running || $row->row_count === null ? null : (int) $row->row_count,
+            'file_count' => $running || $row->file_count === null ? null : (int) $row->file_count,
             'summary' => is_array($summary) ? $summary : null,
             'failure_reason' => $row->failure_reason,
             'started_at' => self::time($row->started_at),
@@ -199,7 +224,17 @@ final class ProspectListExports
     private static function releaseStale(): void
     {
         $now = self::now();
-        self::table()->where('active_slot', self::SLOT)
+        // A request whose finished steps saved their totals ends with them, stopped early at the time limit, so the
+        // rows already screened and marked as sent stay downloadable (they are in its file).
+        self::table()->where('active_slot', self::SLOT)->whereNotNull('row_count')
+            ->where('updated_at', '<', $now->copy()->subSeconds(self::STEP_WAIT_SECONDS))
+            ->update([
+                'status' => self::COMPLETED,
+                'active_slot' => null,
+                'finished_at' => $now,
+                'updated_at' => $now,
+            ]);
+        self::table()->where('active_slot', self::SLOT)->whereNull('row_count')
             ->where('updated_at', '<', $now->copy()->subSeconds(self::STALE_AFTER_SECONDS))
             ->update([
                 'status' => self::FAILED,

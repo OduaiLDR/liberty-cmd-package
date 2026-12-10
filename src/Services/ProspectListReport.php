@@ -25,6 +25,44 @@ final class ProspectListReport
     /** @param string|null $latestTuFile the newest TU file's date (Y-m-d) */
     public function __construct(private ?string $latestTuFile, private string $today) {}
 
+    /**
+     * Everything counted so far, so a file made in several steps gets one report (Monther, Dec 10, 2026: "the report
+     * one report for this file"). The next step goes on from it with {@see self::fromState()}.
+     *
+     * @return array{latest_tu_file: string|null, today: string, rows: int, net_new: int, no_history: int, older: int, days_since_last_seen: int, days_since_first_seen: int, newest: string|null, oldest: string|null}
+     */
+    public function state(): array
+    {
+        return [
+            'latest_tu_file' => $this->latestTuFile,
+            'today' => $this->today,
+            'rows' => $this->rows,
+            'net_new' => $this->netNew,
+            'no_history' => $this->noHistory,
+            'older' => $this->older,
+            'days_since_last_seen' => $this->daysSinceLastSeen,
+            'days_since_first_seen' => $this->daysSinceFirstSeen,
+            'newest' => $this->newest,
+            'oldest' => $this->oldest,
+        ];
+    }
+
+    /** @param array{latest_tu_file: string|null, today: string, rows: int, net_new: int, no_history: int, older: int, days_since_last_seen: int, days_since_first_seen: int, newest: string|null, oldest: string|null} $state */
+    public static function fromState(array $state): self
+    {
+        $report = new self($state['latest_tu_file'], $state['today']);
+        $report->rows = $state['rows'];
+        $report->netNew = $state['net_new'];
+        $report->noHistory = $state['no_history'];
+        $report->older = $state['older'];
+        $report->daysSinceLastSeen = $state['days_since_last_seen'];
+        $report->daysSinceFirstSeen = $state['days_since_first_seen'];
+        $report->newest = $state['newest'];
+        $report->oldest = $state['oldest'];
+
+        return $report;
+    }
+
     /** One row written to the file, with its first and last TU file dates (Y-m-d) or null without a TU row. */
     public function add(?string $firstSeen, ?string $lastSeen): void
     {
