@@ -108,6 +108,31 @@ final class ProspectListCsvFiles
         }
     }
 
+    /** The last person written to the request's file (its last part when split), or null when there is none. */
+    public static function lastProspectId(FilesystemAdapter $disk, string $key, int $part): ?int
+    {
+        $campaignId = $part > 0 ? ProspectListExportFiles::find($key, $part) : null;
+        if ($campaignId === null) {
+            return null;
+        }
+        $stream = $disk->readStream(self::membershipPath($key, $campaignId));
+        if (! is_resource($stream)) {
+            return null;
+        }
+        $last = null;
+        try {
+            while (($line = fgets($stream)) !== false) {
+                if (trim($line) !== '') {
+                    $last = (int) trim($line);
+                }
+            }
+        } finally {
+            self::closeStream($stream);
+        }
+
+        return $last;
+    }
+
     /** Removes the backups a step left behind once its own file is the one the request keeps. */
     public static function dropBackups(FilesystemAdapter $disk, string $key): void
     {

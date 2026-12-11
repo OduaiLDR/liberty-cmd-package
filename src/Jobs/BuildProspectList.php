@@ -198,6 +198,8 @@ final class BuildProspectList implements ShouldQueue
         $stoppedEarly = null;
         $readUntil = Carbon::now()->getTimestamp() + max(0, $this->timeout - self::EXPORT_FINISH_MARGIN_SECONDS);
         $stampedOn = now('America/Los_Angeles');
+        // A later part goes on where the part before stopped reading, so nobody it read is read and screened again.
+        $resumeAt = $before === null ? null : ($this->continuation['position'] ?? $this->positionAfterFile($prospects, $before));
         try {
             if ($stamp && ($idStream = tmpfile()) === false) {
                 throw new RuntimeException('Unable to track prospect list history.');
@@ -282,7 +284,7 @@ final class BuildProspectList implements ShouldQueue
                         ProspectListExports::progress($this->key, $rowsBefore + $count);
 
                         return count($writtenIds);
-                    }, $history, $this->continuation['exported_before'] ?? null);
+                    }, $history, $this->continuation['exported_before'] ?? null, $resumeAt);
             } catch (Throwable $error) {
                 // Dec 8, 2026: a database timeout stopped a 100k file after 56 minutes and threw away 43,561 screened rows,
                 // with their vendor credits. Rows already written stay: the file is finished with them and marked as stopped
@@ -371,7 +373,7 @@ final class BuildProspectList implements ShouldQueue
         $this->next = $stoppedEarly === 'time_limit' && $count < $target
             ? $this->planNextStep($stamp, $target - $count, $stampedOn->toDateString(), $requested, [
                 'rows' => $total, 'files' => $fileCount, 'summary' => $summary, 'report' => $history ? $report->state() : null,
-            ])
+            ], $prospects->lastPosition())
             : null;
         if ($this->next === null) {
             ProspectListExports::complete($this->key, $total, $fileCount, $stopped['export_summary']);
@@ -395,9 +397,10 @@ final class BuildProspectList implements ShouldQueue
      * The next step of this request, or null when the request ends here.
      *
      * @param array{rows: int, files: int, summary: array<string, mixed>, report: array<string, mixed>|null} $soFar
+     * @param array<string, mixed>|null $position where this step stopped reading ({@see ProspectListRepository::lastPosition()})
      * @return array{row_limit: int, continuation: array<string, mixed>, fallback: array<string, mixed>}|null
      */
-    private function planNextStep(bool $stamp, int $remaining, string $stampedOn, int $requested, array $soFar): ?array
+    private function planNextStep(bool $stamp, int $remaining, string $stampedOn, int $requested, array $soFar, ?array $position = null): ?array
     {
         if (! $stamp) {
             // Without export history the people of this step would not be marked as sent, and the next step would repeat them.
@@ -422,9 +425,33 @@ final class BuildProspectList implements ShouldQueue
                 'part' => $step,
                 'requested' => $requested,
                 'so_far' => $soFar,
+                // The next step reads on from here instead of from the start.
+                'position' => $position,
             ],
             'fallback' => [],
         ];
+    }
+
+    /**
+     * Where to go on from when the step before saved no position (it ran before positions were saved, or the file is
+     * continued by hand): just after the last person written to the file. Null when that cannot be found; the step then
+     * reads from the start, which is still right but screens again the people the steps before left out.
+     *
+     * @param array{rows: int, files: int} $before
+     * @return array<string, mixed>|null
+     */
+    private function positionAfterFile(ProspectListRepository $prospects, array $before): ?array
+    {
+        try {
+            $last = ProspectListCsvFiles::lastProspectId(Storage::disk(config('prospect-list-builder.disk')), $this->key, (int) $before['files']);
+            $position = $last === null ? null : $prospects->positionAfter($last, $this->filters);
+        } catch (Throwable $error) {
+            report($error);
+            $position = null;
+        }
+        Log::info('Prospect list export step goes on after the last person in its file.', ['export_key' => $this->key, 'found' => $position !== null]);
+
+        return $position;
     }
 
     /** Queues the next step under the same key, run and history row, so the page keeps showing one file. */

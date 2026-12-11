@@ -63,6 +63,16 @@ SQL;
     /** Set only while a later part of a request is read: people marked as sent on or after this date are skipped. */
     private ?string $exportedBefore = null;
 
+    /**
+     * Where the last read stopped: the last people handed over and taken, in each of the two reads (the net new window,
+     * then the whole list). A later part of the request goes on from it, so nobody an earlier part already handed
+     * over is read and screened again (Dec 11, 2026: the second part of a 200,000-row file screened the 46,726 numbers
+     * the first part had left out on the DNC and TCPA lists all over again, and paid for them again).
+     *
+     * @var array{phase: 'window'|'main', latest: string|null, window_last: array{record_date: string|null, prospect_id: int|string}|null, window_read: int, main_last: array{record_date?: string|null, prospect_id: int|string}|null}|null
+     */
+    private ?array $position = null;
+
     public function count(array $filters, Carbon $asOf): int
     {
         return $this->withQueryTimeout(240, fn (): int => $this->filtered($filters, $asOf)->count());
@@ -78,61 +88,130 @@ SQL;
      *
      * $exportedBefore (Y-m-d) is for the later parts of one request: anyone marked as sent on or after that date, as the
      * earlier parts' people are, is skipped even when the user chose no suppression. It is not a user filter.
+     *
+     * $resumeAt is where the part before stopped ({@see self::lastPosition()}): the read goes on from there.
      */
-    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
     {
         $this->exportedBefore = $exportedBefore;
+        $this->position = $resumeAt;
         try {
-            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history);
+            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt);
         } finally {
             $this->exportedBefore = null;
         }
     }
 
-    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history): void
+    /**
+     * Where the last eachBatch() stopped, for the next part of the request: the last people handed over and taken,
+     * never people handed over when $consume said stop. Null when nothing was taken and there was nowhere to go on from.
+     *
+     * @return array{phase: 'window'|'main', latest: string|null, window_last: array{record_date: string|null, prospect_id: int|string}|null, window_read: int, main_last: array{record_date?: string|null, prospect_id: int|string}|null}|null
+     */
+    public function lastPosition(): ?array
     {
-        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history): void {
+        return $this->position;
+    }
+
+    /**
+     * A position just after this person in the whole-list read, for a later part whose part before saved none (it ran
+     * before positions were saved): it goes on after the last person written to the file. Correct, as everybody before
+     * that person in the list was handed over already; the net new people an earlier window read left out may come
+     * round once more. Null when the person is gone.
+     *
+     * @return array{phase: 'main', latest: null, window_last: null, window_read: int, main_last: array{record_date?: string|null, prospect_id: int}}|null
+     */
+    public function positionAfter(int $prospectId, array $filters): ?array
+    {
+        $person = $this->table('TblProspects')->where('PK', $prospectId)->first(['PK', 'Creation_Date']);
+        if ($person === null) {
+            return null;
+        }
+
+        return [
+            'phase' => 'main',
+            'latest' => null,
+            'window_last' => null,
+            'window_read' => 0,
+            'main_last' => empty($filters['recent_first'])
+                ? ['prospect_id' => $prospectId]
+                : ['record_date' => $person->Creation_Date, 'prospect_id' => $prospectId],
+        ];
+    }
+
+    /** Rows read at a time; tests make it small to stop part way. */
+    protected function exportBatchSize(): int
+    {
+        return self::EXPORT_BATCH_SIZE;
+    }
+
+    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history, ?array $resumeAt = null): void
+    {
+        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt): void {
             if (! empty($filters['fresh_mailed'])) {
+                // Newest mailed pulls rank by mail date: they keep no position, and a later part reads them from the start.
+                $this->position = null;
                 $this->eachFreshBatch($filters, $columns, $asOf, $rowLimit,
                     $history ? fn (Collection $rows): mixed => $consume($this->withTuHistory($rows)) : $consume);
 
                 return;
             }
 
+            $batchSize = $this->exportBatchSize();
             $remaining = $rowLimit;
             $prepare = $history ? $this->withTuHistory(...) : null;
             $offered = [];
-            $latest = $history ? $this->latestTuFileDate() : null;
-            if ($latest !== null) {
-                $window = $this->exportQuery($filters, $columns, $asOf)
-                    ->where('p.Creation_Date', '>=', Carbon::parse($latest)->subDays(self::NET_NEW_WINDOW_DAYS)->toDateString());
-                $lastRow = null;
-                for ($read = 0; $remaining > 0 && $read < self::NET_NEW_WINDOW_MAX_ROWS;) {
-                    $page = $this->orderRecordPage(clone $window, ['recent_first' => true], self::EXPORT_BATCH_SIZE, $lastRow);
+            // A later part keeps the newest TU file the first part used, so net new means the same in every part.
+            $latest = $history ? ($resumeAt['latest'] ?? $this->latestTuFileDate()) : null;
+            $windowFrom = $latest === null ? null : Carbon::parse($latest)->subDays(self::NET_NEW_WINDOW_DAYS)->toDateString();
+            // The window read of the parts before handed over its net new people up to this row; they are not offered again.
+            $earlierWindow = $latest === null ? null : ($resumeAt['window_last'] ?? null);
+            $windowLast = $earlierWindow;
+            $windowRead = (int) ($resumeAt['window_read'] ?? 0);
+            if ($latest !== null && ($resumeAt['phase'] ?? 'window') === 'window') {
+                $window = $this->exportQuery($filters, $columns, $asOf)->where('p.Creation_Date', '>=', $windowFrom);
+                $lastRow = $windowLast === null ? null : (object) $windowLast;
+                while ($remaining > 0 && $windowRead < self::NET_NEW_WINDOW_MAX_ROWS) {
+                    $page = $this->orderRecordPage(clone $window, ['recent_first' => true], $batchSize, $lastRow);
                     $rows = $this->withTuHistory($this->readExportPage($page, $filters, $columns));
                     if ($rows->isEmpty()) {
                         break;
                     }
-                    $read += $rows->count();
+                    $windowRead += $rows->count();
                     $lastRow = $rows->last();
                     $netNew = $rows->filter(static fn (object $row): bool => $row->first_seen !== null && $row->first_seen >= $latest)->values();
                     foreach ($netNew as $row) {
                         $offered[$row->prospect_id] = true;
                     }
-                    if ($netNew->isNotEmpty() && ! $this->offer($netNew, $remaining, $consume)) {
+                    $taken = function (object $row) use (&$windowLast, $latest, $windowRead): void {
+                        $windowLast = self::positionKey($row, true);
+                        $this->position = ['phase' => 'window', 'latest' => $latest, 'window_last' => $windowLast, 'window_read' => $windowRead, 'main_last' => null];
+                    };
+                    if ($netNew->isNotEmpty() && ! $this->offer($netNew, $remaining, $consume, null, $taken)) {
                         return;
                     }
-                    if ($rows->count() < self::EXPORT_BATCH_SIZE) {
+                    // The whole page is done: a next part reads on after it.
+                    $taken($rows->last());
+                    if ($rows->count() < $batchSize) {
                         break;
                     }
                 }
             }
 
+            $recentFirst = ! empty($filters['recent_first']);
             $query = $this->exportQuery($filters, $columns, $asOf);
-            $lastRow = null;
+            if ($earlierWindow !== null) {
+                $query->addSelect('p.Creation_Date as listed_on');
+            }
+            $mainLast = ($resumeAt['phase'] ?? null) === 'main' ? ($resumeAt['main_last'] ?? null) : null;
+            $lastRow = $mainLast === null ? null : (object) $mainLast;
+            $taken = function (object $row) use (&$windowLast, &$windowRead, $latest, $recentFirst): void {
+                $this->position = ['phase' => 'main', 'latest' => $latest, 'window_last' => $windowLast, 'window_read' => $windowRead,
+                    'main_last' => self::positionKey($row, $recentFirst)];
+            };
             while ($remaining > 0) {
                 // Net new people already handed over are skipped, so read whole pages past them.
-                $pageSize = $offered === [] ? min(self::EXPORT_BATCH_SIZE, $remaining) : self::EXPORT_BATCH_SIZE;
+                $pageSize = $offered === [] && $earlierWindow === null ? min($batchSize, $remaining) : $batchSize;
                 $page = $this->orderRecordPage(clone $query, $filters, $pageSize, $lastRow);
                 $rows = $this->readExportPage($page, $filters, $columns);
                 if ($rows->isEmpty()) {
@@ -140,18 +219,61 @@ SQL;
                 }
                 $lastRow = $rows->last();
                 $rest = $offered === [] ? $rows : $rows->reject(static fn (object $row): bool => isset($offered[$row->prospect_id]))->values();
-                if (($rest->isNotEmpty() && ! $this->offer($rest, $remaining, $consume, $prepare)) || $rows->count() < $pageSize) {
+                if ($earlierWindow !== null) {
+                    $rest = $this->withoutEarlierNetNew($rest, (object) $earlierWindow, (string) $windowFrom, (string) $latest);
+                }
+                if (($rest->isNotEmpty() && ! $this->offer($rest, $remaining, $consume, $prepare, $taken)) || $rows->count() < $pageSize) {
                     return;
                 }
+                $taken($rows->last());
             }
         });
+    }
+
+    /**
+     * Leaves out the net new people the window read of the parts before already handed over: in the net new window
+     * and at or before its last row, in its order (newest first, then by PK). The others go on.
+     */
+    private function withoutEarlierNetNew(Collection $rows, object $windowLast, string $windowFrom, string $latest): Collection
+    {
+        $lastDate = (string) $windowLast->record_date;
+        $lastId = (int) $windowLast->prospect_id;
+        $read = $rows->filter(static function (object $row) use ($windowFrom, $lastDate, $lastId): bool {
+            $listedOn = $row->listed_on === null ? null : (string) $row->listed_on;
+            if ($listedOn === null || $listedOn < $windowFrom) {
+                return false;
+            }
+
+            return $listedOn > $lastDate || ($listedOn === $lastDate && (int) $row->prospect_id <= $lastId);
+        });
+        if ($read->isEmpty()) {
+            return $rows;
+        }
+        $history = $this->tuHistory($read->map(static fn (object $row): int => (int) $row->prospect_id)->values()->all());
+        $handedOver = [];
+        foreach ($read as $row) {
+            $firstSeen = $history[(int) $row->prospect_id][0] ?? null;
+            if ($firstSeen !== null && $firstSeen >= $latest) {
+                $handedOver[(int) $row->prospect_id] = true;
+            }
+        }
+
+        return $handedOver === [] ? $rows : $rows->reject(static fn (object $row): bool => isset($handedOver[(int) $row->prospect_id]))->values();
+    }
+
+    /** @return array{record_date?: string|null, prospect_id: int|string} what the page after this row starts from */
+    private static function positionKey(object $row, bool $byDate): array
+    {
+        return $byDate
+            ? ['record_date' => $row->record_date === null ? null : (string) $row->record_date, 'prospect_id' => $row->prospect_id]
+            : ['prospect_id' => $row->prospect_id];
     }
 
     /**
      * @param (callable(Collection): Collection)|null $prepare runs on each part just before it is handed over
      * @return bool whether more rows are wanted
      */
-    private function offer(Collection $rows, int &$remaining, callable $consume, ?callable $prepare = null): bool
+    private function offer(Collection $rows, int &$remaining, callable $consume, ?callable $prepare = null, ?callable $taken = null): bool
     {
         $rows = $rows->values();
         for ($offset = 0; $offset < $rows->count() && $remaining > 0;) {
@@ -160,6 +282,10 @@ SQL;
             $kept = $consume($prepare === null ? $part : $prepare($part));
             if ($kept === false) {
                 return false;
+            }
+            // The part was taken (written or left out): a next part of the request starts after it.
+            if ($taken !== null) {
+                $taken($part->last());
             }
             $remaining -= is_int($kept) ? $kept : $part->count();
         }

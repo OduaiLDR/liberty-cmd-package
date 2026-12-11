@@ -1678,14 +1678,14 @@ test('an export that stops on a database timeout keeps and marks the rows it alr
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
         {
             parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
                 if ($this->scenario === 'after two rows') {
                     $consume($rows->take(2)->values());
                 }
                 throw new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired');
-            }, $history, $exportedBefore);
+            }, $history, $exportedBefore, $resumeAt);
         }
     };
 
@@ -1792,6 +1792,9 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
         /** @var list<string|null> */
         public array $skipDates = [];
 
+        /** @var list<array<string, mixed>|null> */
+        public array $resumes = [];
+
         public function __construct(private SQLiteConnection $database, private string $stop) {}
 
         protected function connection(): ConnectionInterface
@@ -1799,9 +1802,10 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
         {
             $this->skipDates[] = $exportedBefore;
+            $this->resumes[] = $resumeAt;
             parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
                 $consume($rows->take(2)->values());
                 if ($this->stop === 'database') {
@@ -1810,7 +1814,7 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
                 Carbon::setTestNow(Carbon::now()->addSeconds(BuildProspectList::EXPORT_TIMEOUT_SECONDS));
 
                 return $consume($rows->slice(2)->values());
-            }, $history, $exportedBefore);
+            }, $history, $exportedBefore, $resumeAt);
         }
     };
 }
@@ -1964,6 +1968,7 @@ test('a file that reaches its time limit goes on into the same file, with one hi
             ->and($next->continuation)->toMatchArray(['exported_before' => '2026-12-08', 'part' => 2, 'requested' => 4])
             ->and($next->continuation['so_far'])->toMatchArray(['rows' => 2, 'files' => $rowsPerFile === null ? 1 : 2])
             ->and($next->continuation['so_far']['report']['rows'])->toBe(2)
+            ->and($next->continuation)->toHaveKey('position')
             ->and($next->continuation['so_far']['summary'])->not->toHaveKey('stopped_early');
         $logger->shouldHaveReceived('info')->withArgs(static fn (string $message, array $context = []): bool => $message === 'Prospect list export goes on in its next step.'
             && $context['step'] === 2 && $context['rows_in_file'] === 2 && $context['rows_left'] === 2)->once();
@@ -2234,7 +2239,7 @@ test('a file that stopped early goes on by hand into the same file, with one his
     try {
         $files = [];
         $dispatched = [];
-        [$cache] = stepJobFixtures($files, $dispatched);
+        [$cache, $logger] = stepJobFixtures($files, $dispatched);
         $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
         $columns = ['campaign_id', 'full_name'];
         ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], $columns, 4, null);
@@ -2280,6 +2285,9 @@ test('a file that stopped early goes on by hand into the same file, with one his
 
         // The step adds the rest to the same file and ends the request as one file with one report.
         $next->handle($this->prospects);
+        // Continued by hand, the step has no saved position: it goes on after the last person written to the file.
+        $logger->shouldHaveReceived('info')->withArgs(static fn (string $message, array $context = []): bool => $message === 'Prospect list export step goes on after the last person in its file.'
+            && $context['found'] === true)->once();
         $finished = $this->connection->table('prospect_list_exports')->where('export_key', $key)->first();
         $summary = json_decode($finished->summary, true);
         $csv = storedCsv($files[ProspectListRuns::artifact($key)]);
@@ -2335,4 +2343,108 @@ test('the continue command only shows what it would do unless confirmed, and ref
         Carbon::setTestNow();
         Facade::setFacadeApplication($previousApplication);
     }
+});
+
+/**
+ * Six people in the net new window of the newest TU file (2026-12-08), the odd ones net new, and four older ones, plus
+ * the list the tests start with; read two at a time so a part can stop part way through each read.
+ */
+function prospectsReadTwoAtATime(SQLiteConnection $connection): ProspectListRepository
+{
+    $person = static fn (int $pk, string $createdAt, bool $netNew): array => [$connection->table('TblProspects')->insert([
+        'PK' => $pk, 'Client' => "Ann P{$pk}", 'Address' => "{$pk} Main St", 'Zip' => '90001', 'Phone' => '55500'.$pk.'00',
+        'Email' => "p{$pk}@example.test", 'State' => 'CA', 'Creation_Date' => $createdAt, 'Contacted' => 0, 'Opt_Out' => 0,
+        'Invalid_Phone' => 0, 'Latest_Export_Date' => null, 'Last_SMS_Date' => '2026-07-15', 'Current_Debt' => 20000,
+        'Current_Debt_Source' => 'TblTUData', 'Current_Debt_Source_PK' => 90,
+    ]), $connection->table('TblTUData')->insert([
+        'PK' => 1000 + $pk, 'ncoaAddr_frstNme' => 'Ann', 'ncoaAddr_lastNme' => "P{$pk}", 'ncoaAddr_addrLine1Txt' => "{$pk} Main St",
+        'SMS_Zip5' => '90001', 'Creation_Date' => $netNew ? '2026-12-08' : '2026-10-01',
+    ])];
+    foreach (range(101, 106) as $index => $pk) {
+        $person($pk, sprintf('2026-12-07 %02d:00:00', 20 - $index), $pk % 2 === 1);
+    }
+    foreach (range(107, 110) as $index => $pk) {
+        $person($pk, sprintf('2026-11-25 %02d:00:00', 20 - $index), false);
+    }
+
+    return new class($connection) extends ProspectListRepository {
+        public function __construct(private SQLiteConnection $database) {}
+
+        protected function connection(): ConnectionInterface
+        {
+            return $this->database;
+        }
+
+        protected function exportBatchSize(): int
+        {
+            return 2;
+        }
+    };
+}
+
+/**
+ * Reads the whole list in parts that each take $parts handovers and stop, every part going on from where the one before
+ * stopped; each handover is left out (as a number on the DNC list is), so the read goes on to the end.
+ *
+ * @return array{0: list<int>, 1: list<list<int>>} the people handed over in order, and per part
+ */
+function readInParts(ProspectListRepository $prospects, ?int $parts, ?array $from = null): array
+{
+    $handed = [];
+    $perPart = [];
+    $position = $from;
+    for ($part = 0; $part < 50; $part++) {
+        $seen = [];
+        $calls = 0;
+        $prospects->eachBatch(['recent_first' => true], ['full_name'], Carbon::parse('2026-12-10'), 100,
+            function (Collection $rows) use (&$seen, &$calls, $parts): int|false {
+                if ($parts !== null && $calls >= $parts) {
+                    return false;
+                }
+                $calls++;
+                foreach ($rows as $row) {
+                    $seen[] = (int) $row->prospect_id;
+                }
+
+                return 0;
+            }, true, null, $position);
+        $position = $prospects->lastPosition();
+        if ($seen === []) {
+            break;
+        }
+        $handed = [...$handed, ...$seen];
+        $perPart[] = $seen;
+        if ($parts === null) {
+            break;
+        }
+    }
+
+    return [$handed, $perPart];
+}
+
+test('a later part reads on where the part before stopped, so nobody is read and screened twice and nobody is missed', function (int $parts): void {
+    $prospects = prospectsReadTwoAtATime($this->connection);
+    [$everyone] = readInParts($prospects, null);
+    // Net new people first, then the rest of the list newest first.
+    expect(array_slice($everyone, 0, 3))->toBe([101, 103, 105])
+        ->and(array_slice($everyone, 3, 7))->toBe([102, 104, 106, 107, 108, 109, 110])
+        ->and(count($everyone))->toBe(count(array_unique($everyone)));
+
+    [$handed, $perPart] = readInParts($prospects, $parts);
+    expect($handed)->toBe($everyone)
+        ->and(count($perPart))->toBeGreaterThan(2);
+})->with(['one handover a part' => [1], 'two handovers a part' => [2], 'three handovers a part' => [3]]);
+
+test('a part whose part before saved no position goes on after the last person written, missing nobody', function (): void {
+    $prospects = prospectsReadTwoAtATime($this->connection);
+    [$everyone] = readInParts($prospects, null);
+    // As 1000000013 on Dec 11, 2026: the parts before ran without positions and wrote last someone from the whole-list read.
+    $lastWritten = 106;
+    $position = $prospects->positionAfter($lastWritten, ['recent_first' => true]);
+    expect($position)->toMatchArray(['phase' => 'main', 'window_last' => null, 'main_last' => ['record_date' => '2026-12-07 15:00:00', 'prospect_id' => 106]])
+        ->and($prospects->positionAfter(999_999, ['recent_first' => true]))->toBeNull()
+        ->and($prospects->positionAfter(106, [])['main_last'])->toBe(['prospect_id' => 106]);
+
+    [$handed] = readInParts($prospects, 1, $position);
+    expect($handed)->toBe(array_slice($everyone, array_search($lastWritten, $everyone, true) + 1));
 });
