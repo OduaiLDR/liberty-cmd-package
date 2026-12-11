@@ -166,7 +166,7 @@ final class ProspectListCsvFiles
                         throw new RuntimeException('Unable to put back the prospect list made before this step.');
                     }
                 } finally {
-                    fclose($backup);
+                    self::closeStream($backup);
                 }
                 $disk->delete($path.self::BACKUP_SUFFIX);
                 $restored = true;
@@ -184,12 +184,25 @@ final class ProspectListCsvFiles
     public function close(): void
     {
         if ($this->stream !== null) {
-            fclose($this->stream);
+            self::closeStream($this->stream);
             $this->stream = null;
         }
         if ($this->membership !== null) {
-            fclose($this->membership);
+            self::closeStream($this->membership);
             $this->membership = null;
+        }
+    }
+
+    /**
+     * Closes a stream unless it is closed already: the S3 client closes a stream it uploaded once it lets go of it, at a
+     * time PHP's garbage collector picks, so a stream handed to put may or may not be open afterwards.
+     *
+     * @param resource|null $stream
+     */
+    private static function closeStream($stream): void
+    {
+        if (is_resource($stream)) {
+            fclose($stream);
         }
     }
 
@@ -240,16 +253,30 @@ final class ProspectListCsvFiles
             try {
                 $copied = stream_copy_to_stream($previous, $target);
             } finally {
-                fclose($previous);
+                self::closeStream($previous);
             }
             // A download cut short would drop rows already marked as sent, so the whole file must be there.
             if ($copied !== $expected) {
                 throw new RuntimeException('The prospect list made before this step was not read in full.');
             }
             // The backup is written with put, as every file is: a copy on S3 would need to read the object's ACL first.
-            rewind($target);
-            if (! $this->disk->put($path.self::BACKUP_SUFFIX, $target, $options)) {
+            // It goes up from a copy of its own, never from the file this step writes on: the S3 client closes a stream
+            // it uploaded, and on Dec 10, 2026 it closed the working file under the next step's first row.
+            $copy = tmpfile();
+            if ($copy === false) {
                 throw new RuntimeException('Unable to keep the prospect list made before this step.');
+            }
+            try {
+                rewind($target);
+                if (stream_copy_to_stream($target, $copy) !== $expected) {
+                    throw new RuntimeException('Unable to keep the prospect list made before this step.');
+                }
+                rewind($copy);
+                if (! $this->disk->put($path.self::BACKUP_SUFFIX, $copy, $options)) {
+                    throw new RuntimeException('Unable to keep the prospect list made before this step.');
+                }
+            } finally {
+                self::closeStream($copy);
             }
             $this->backups[] = $path;
             fseek($target, 0, SEEK_END);

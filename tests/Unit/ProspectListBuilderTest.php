@@ -1847,6 +1847,12 @@ function memoryDisk(array &$files, array &$cutReads): \Illuminate\Filesystem\Fil
     $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
     $disk->shouldReceive('put')->andReturnUsing(function (string $path, mixed $contents) use (&$files): bool {
         $files[$path] = is_resource($contents) ? stream_get_contents($contents) : (string) $contents;
+        // The S3 client closes a stream it uploaded once it lets go of it, at a time PHP's garbage collector picks
+        // (Dec 10, 2026: a step's working file closed under it and its first row failed). Closed here at once, the
+        // worst case, so no code may use a stream after handing it to put.
+        if (is_resource($contents)) {
+            fclose($contents);
+        }
 
         return true;
     });
@@ -2218,4 +2224,115 @@ test('a later part of a request skips people marked as sent since its first part
     expect($read('2026-12-08'))->toBe(array_values(array_slice($everyone, 1)))
         // The skip date is not kept for the next read.
         ->and($read(null))->toBe($everyone);
+});
+
+test('a file that stopped early goes on by hand into the same file, with one history row, one campaign ID and one report', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.tcpa_scrub' => ['enabled' => false]]);
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        $files = [];
+        $dispatched = [];
+        [$cache] = stepJobFixtures($files, $dispatched);
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        $columns = ['campaign_id', 'full_name'];
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], $columns, 4, null);
+        $cache->put($key, ['id' => 'export', 'kind' => 'export', 'status' => 'pending', 'campaign' => null]);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', [], $columns, '2026-12-08', 4))
+            ->handle(prospectsThatRunOutOfTime($this->connection, 'time limit'));
+        $campaignId = ProspectListExportFiles::find($key, 1);
+        // Dec 10, 2026: the second step failed on its first row (the S3 client had closed the file it was writing).
+        Carbon::setTestNow(Carbon::parse('2026-12-08 12:00:00', 'America/Los_Angeles'));
+        $dispatched[0]->failed(new TypeError('fwrite(): supplied resource is not a valid stream resource'));
+        $stopped = $this->connection->table('prospect_list_exports')->first();
+        expect([$stopped->status, (int) $stopped->row_count, json_decode($stopped->summary, true)['stopped_early']])
+            ->toBe(['completed', 2, ['reason' => 'error', 'rows_asked' => 4]]);
+
+        expect(\Cmd\Reports\Services\ProspectListContinuation::plan('999'))->toBe(['ok' => false, 'reason' => 'No file has that campaign ID.']);
+        $plan = \Cmd\Reports\Services\ProspectListContinuation::plan($campaignId);
+        expect($plan)->toMatchArray(['ok' => true, 'key' => $key, 'run_id' => 'export', 'columns' => $columns, 'as_of' => '2026-12-08',
+            'requested' => 4, 'made' => 2, 'files' => 1, 'stopped_reason' => 'error'])
+            ->and($plan['summary'])->not->toHaveKey('stopped_early')
+            ->and($plan['report'])->toMatchArray(['rows' => 2, 'today' => '2026-12-08'])
+            // Looking changes nothing.
+            ->and($this->connection->table('prospect_list_exports')->value('status'))->toBe('completed')
+            ->and($dispatched)->toHaveCount(1);
+
+        // Another file being made holds it back.
+        $other = ProspectListRuns::key('lendingtower', 'actor', 'other');
+        ProspectListExports::start($other, 'other', 'lendingtower', 'actor', [], ['full_name'], 10, null);
+        expect(\Cmd\Reports\Services\ProspectListContinuation::plan($campaignId))->toBe(['ok' => false, 'reason' => 'Another file is being made; wait until it is done.'])
+            ->and(\Cmd\Reports\Services\ProspectListContinuation::start($plan))->toBeFalse()
+            ->and($dispatched)->toHaveCount(1);
+        ProspectListExports::forget($other);
+
+        expect(\Cmd\Reports\Services\ProspectListContinuation::start($plan))->toBeTrue();
+        $running = $this->connection->table('prospect_list_exports')->where('export_key', $key)->first();
+        expect([$running->status, $running->active_slot, $running->finished_at])->toBe(['running', 'export', null])
+            ->and(ProspectListExports::history('lendingtower', 1, 25)['data'][0])->toMatchArray(['status' => 'running', 'row_count' => null, 'files' => []])
+            ->and($cache->get($key))->toMatchArray(['id' => 'export', 'status' => 'pending', 'row_limit' => 4, 'campaign' => null, 'as_of' => '2026-12-08'])
+            ->and($dispatched)->toHaveCount(2);
+        $next = $dispatched[1];
+        expect([$next->key, $next->id, $next->rowLimit, $next->rowsPerFile, $next->columns])->toBe([$key, 'export', 2, null, $columns])
+            ->and($next->continuation)->toMatchArray(['exported_before' => '2026-12-08', 'part' => 2, 'requested' => 4])
+            ->and($next->continuation['so_far'])->toMatchArray(['rows' => 2, 'files' => 1]);
+
+        // The step adds the rest to the same file and ends the request as one file with one report.
+        $next->handle($this->prospects);
+        $finished = $this->connection->table('prospect_list_exports')->where('export_key', $key)->first();
+        $summary = json_decode($finished->summary, true);
+        $csv = storedCsv($files[ProspectListRuns::artifact($key)]);
+        $membership = explode("\n", trim($files[ProspectListRuns::membershipDirectory($key).'/'.$campaignId.'.ids']));
+        expect([$finished->status, $finished->active_slot, (int) $finished->row_count])->toBe(['completed', null, 4])
+            ->and($summary)->not->toHaveKey('stopped_early')
+            ->and($summary['report']['net_new'] + $summary['report']['non_net_new'])->toBe(4)
+            ->and($cache->get($key))->toMatchArray(['status' => 'completed', 'count' => 4])
+            ->and($csv)->toHaveCount(5)
+            ->and(array_unique(array_column(array_slice($csv, 1), 0)))->toBe([$campaignId])
+            ->and(array_unique($membership))->toHaveCount(4)
+            ->and($this->connection->table('prospect_list_export_files')->where('export_key', $key)->count())->toBe(1)
+            ->and($this->connection->table('TblProspects')->where('Latest_Export_Date', '2026-12-08')->count())->toBe(4)
+            ->and(array_filter(array_keys($files), static fn (string $path): bool => str_ends_with($path, ProspectListCsvFiles::BACKUP_SUFFIX)))->toBe([])
+            ->and(\Cmd\Reports\Services\ProspectListContinuation::plan($campaignId))->toBe(['ok' => false, 'reason' => 'That file did not stop early.']);
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+});
+
+test('the continue command only shows what it would do unless confirmed, and refuses an unknown file', function (): void {
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-08 10:00:00', 'America/Los_Angeles'));
+    try {
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', [], ['full_name'], 10, null);
+        $campaignId = ProspectListExportFiles::reserve($key, 1, null);
+        ProspectListExports::complete($key, 4, 1, ['fields' => [], 'states' => [], 'stopped_early' => ['reason' => 'error', 'rows_asked' => 10]]);
+        $run = function (array $input): array {
+            $command = new \Cmd\Reports\Console\Commands\ContinueProspectList();
+            $command->setLaravel(Container::getInstance());
+            $tester = new \Symfony\Component\Console\Tester\CommandTester($command);
+            $code = $tester->execute($input);
+
+            return [$code, $tester->getDisplay()];
+        };
+
+        [$code, $output] = $run(['campaign' => $campaignId]);
+        expect($code)->toBe(0)
+            ->and($output)->toContain('4 of 10 rows made, stopped early (error); 6 rows to go, from the people not sent since 2026-12-08')
+            ->and($output)->toContain('Dry run: nothing changed.')
+            ->and($this->connection->table('prospect_list_exports')->value('status'))->toBe('completed');
+
+        [$code, $output] = $run(['campaign' => '999']);
+        expect($code)->toBe(1)->and($output)->toContain('No file has that campaign ID.');
+    } finally {
+        Carbon::setTestNow();
+        Facade::setFacadeApplication($previousApplication);
+    }
 });

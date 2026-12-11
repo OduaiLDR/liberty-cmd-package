@@ -209,6 +209,7 @@ class ReportsServiceProvider extends ServiceProvider
         if ($this->app->runningInConsole()) {
             $this->commands([
                 TestDatabaseConnections::class,
+                \Cmd\Reports\Console\Commands\ContinueProspectList::class,
                 SyncBalances::class,
                 SyncBalancesHistory::class,
                 SyncEnrollmentPlans::class,

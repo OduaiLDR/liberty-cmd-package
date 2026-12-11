@@ -50,6 +50,25 @@ final class ProspectListExports
         return true;
     }
 
+    /**
+     * Makes a finished file the running one again, so a next step can add to it (prospect-list:continue). False when
+     * another file is being made or the row is not a finished one.
+     */
+    public static function reopen(string $key): bool
+    {
+        self::releaseStale();
+        try {
+            return self::table()->where('export_key', $key)->where('status', self::COMPLETED)->whereNull('active_slot')->update([
+                'status' => self::RUNNING,
+                'active_slot' => self::SLOT,
+                'finished_at' => null,
+                'updated_at' => self::now(),
+            ]) === 1;
+        } catch (UniqueConstraintViolationException) {
+            return false;
+        }
+    }
+
     /** Undo start() when the job could not be queued. */
     public static function forget(string $key): void
     {
