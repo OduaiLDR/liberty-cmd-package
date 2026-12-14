@@ -84,7 +84,8 @@ SQL;
      *
      * With $history every row carries first_seen and last_seen (its first and last TU file, Y-m-d or null), and the
      * people first seen in the newest TU file come first (Sam, Dec 4, 2026: "it needs to always prioritize net news
-     * ... This is not a filter this is in the hard code"). Newest mailed pulls keep their own mail-date order.
+     * ... This is not a filter this is in the hard code") unless that is switched off ({@see self::netNewFirst()}).
+     * Newest mailed pulls keep their own mail-date order.
      *
      * $exportedBefore (Y-m-d) is for the later parts of one request: anyone marked as sent on or after that date, as the
      * earlier parts' people are, is skipped even when the user chose no suppression. It is not a user filter.
@@ -139,6 +140,15 @@ SQL;
         ];
     }
 
+    /**
+     * Whether a new export puts the people first seen in the newest TU file first. Sam, Dec 14, 2026: "please remove the
+     * prioritize net new criteria"; the runner setting PROSPECT_LIST_BUILDER_NET_NEW_FIRST=false turns it off.
+     */
+    public static function netNewFirst(): bool
+    {
+        return (bool) config('prospect-list-builder.net_new_first', true);
+    }
+
     /** Rows read at a time; tests make it small to stop part way. */
     protected function exportBatchSize(): int
     {
@@ -161,8 +171,10 @@ SQL;
             $remaining = $rowLimit;
             $prepare = $history ? $this->withTuHistory(...) : null;
             $offered = [];
-            // A later part keeps the newest TU file the first part used, so net new means the same in every part.
-            $latest = $history ? ($resumeAt['latest'] ?? $this->latestTuFileDate()) : null;
+            // A later part keeps the first part's choice, whatever the setting says now: its position names the newest TU
+            // file only when net new people came first. It keeps that file too, so net new means the same in every part.
+            $netNewFirst = $resumeAt === null ? self::netNewFirst() : ($resumeAt['latest'] ?? null) !== null;
+            $latest = $history && $netNewFirst ? ($resumeAt['latest'] ?? $this->latestTuFileDate()) : null;
             $windowFrom = $latest === null ? null : Carbon::parse($latest)->subDays(self::NET_NEW_WINDOW_DAYS)->toDateString();
             // The window read of the parts before handed over its net new people up to this row; they are not offered again.
             $earlierWindow = $latest === null ? null : ($resumeAt['window_last'] ?? null);

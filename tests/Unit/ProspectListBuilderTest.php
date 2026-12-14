@@ -2448,3 +2448,45 @@ test('a part whose part before saved no position goes on after the last person w
     [$handed] = readInParts($prospects, 1, $position);
     expect($handed)->toBe(array_slice($everyone, array_search($lastWritten, $everyone, true) + 1));
 });
+
+test('with net new first switched off a file goes newest first only, and a file made in parts keeps the order of its first part', function (): void {
+    $prospects = prospectsReadTwoAtATime($this->connection);
+    [$netNewFirst] = readInParts($prospects, null);
+    expect(ProspectListFields::catalog()['net_new_first'])->toBeTrue()
+        ->and(array_slice($netNewFirst, 0, 3))->toBe([101, 103, 105]);
+
+    // Sam, Dec 14, 2026: "please remove the prioritize net new criteria". The page's order only: newest first.
+    config(['prospect-list-builder.net_new_first' => false]);
+    [$newestFirst] = readInParts($prospects, null);
+    // The people the tests start with are older and come last either way.
+    expect($newestFirst)->toBe([...range(101, 110), ...array_slice($netNewFirst, 10)])
+        ->and(count($netNewFirst))->toBeGreaterThan(10)
+        ->and(ProspectListFields::catalog()['net_new_first'])->toBeFalse()
+        ->and(readInParts($prospects, 1)[0])->toBe($newestFirst)
+        ->and(readInParts($prospects, 3)[0])->toBe($newestFirst);
+
+    // The first part hands over one batch and stops; the parts after it go on with the switch the other way.
+    $firstPart = static function () use ($prospects): array {
+        $seen = [];
+        $prospects->eachBatch(['recent_first' => true], ['full_name'], Carbon::parse('2026-12-10'), 100,
+            static function (Collection $rows) use (&$seen): int|false {
+                if ($seen !== []) {
+                    return false;
+                }
+                foreach ($rows as $row) {
+                    $seen[] = (int) $row->prospect_id;
+                }
+
+                return 0;
+            }, true);
+
+        return [$seen, $prospects->lastPosition()];
+    };
+    [$started, $position] = $firstPart();
+    config(['prospect-list-builder.net_new_first' => true]);
+    expect([...$started, ...readInParts($prospects, 2, $position)[0]])->toBe($newestFirst);
+
+    [$started, $position] = $firstPart();
+    config(['prospect-list-builder.net_new_first' => false]);
+    expect([...$started, ...readInParts($prospects, 2, $position)[0]])->toBe($netNewFirst);
+});

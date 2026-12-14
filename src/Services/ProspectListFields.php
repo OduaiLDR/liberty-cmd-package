@@ -6,6 +6,7 @@ namespace Cmd\Reports\Services;
 
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use Cmd\Reports\Repositories\ProspectListRepository;
 
 final class ProspectListFields
 {
@@ -187,6 +188,8 @@ final class ProspectListFields
             'campaign_file' => true,
             // Every export carries the short report (net news, drop offs, data age).
             'export_report' => true,
+            // Whether a new file puts the net new people first (runner setting, on unless switched off).
+            'net_new_first' => ProspectListRepository::netNewFirst(),
             'age_filter' => self::birthDateColumn() !== null,
             'fresh_mailed_filter' => true,
             'record_recency_filters' => true,

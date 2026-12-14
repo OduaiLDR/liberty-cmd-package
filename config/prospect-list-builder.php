@@ -9,6 +9,10 @@ return [
     'disk' => env('PROSPECT_LIST_BUILDER_DISK', 's3'),
     'dob_column' => env('PROSPECT_LIST_BUILDER_TU_DOB_COLUMN', 'dob'),
     'stamp_exports' => (bool) env('PROSPECT_LIST_BUILDER_STAMP_EXPORTS', false),
+    // People first seen in the newest TU file go first in an export (Sam, Dec 4, 2026). Sam, Dec 14, 2026: "please remove
+    // the prioritize net new criteria". Set to false to sort by the page's choice only; a file made in parts keeps the
+    // choice of its first part.
+    'net_new_first' => (bool) env('PROSPECT_LIST_BUILDER_NET_NEW_FIRST', true),
     'allow_exclusion_overrides' => (bool) env('PROSPECT_LIST_BUILDER_ALLOW_EXCLUSION_OVERRIDES', false),
     // Counts and exports are kept in their own cache table, so clearing the app cache on a deploy keeps them.
     'run_store' => env('PROSPECT_LIST_BUILDER_RUN_STORE', 'prospect-lists'),
