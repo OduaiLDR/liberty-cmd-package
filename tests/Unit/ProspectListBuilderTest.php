@@ -1678,14 +1678,14 @@ test('an export that stops on a database timeout keeps and marks the rows it alr
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $detailsAfter = false, ?callable $skipPhones = null): void
         {
             parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
                 if ($this->scenario === 'after two rows') {
                     $consume($rows->take(2)->values());
                 }
                 throw new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired');
-            }, $history, $exportedBefore, $resumeAt, $historyAfter);
+            }, $history, $exportedBefore, $resumeAt, $detailsAfter, $skipPhones);
         }
     };
 
@@ -1802,7 +1802,7 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $detailsAfter = false, ?callable $skipPhones = null): void
         {
             $this->skipDates[] = $exportedBefore;
             $this->resumes[] = $resumeAt;
@@ -1814,7 +1814,7 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
                 Carbon::setTestNow(Carbon::now()->addSeconds(BuildProspectList::EXPORT_TIMEOUT_SECONDS));
 
                 return $consume($rows->slice(2)->values());
-            }, $history, $exportedBefore, $resumeAt, $historyAfter);
+            }, $history, $exportedBefore, $resumeAt, $detailsAfter, $skipPhones);
         }
     };
 }
@@ -2636,7 +2636,7 @@ test('the TU history for the report is looked up only for the people who pass sc
             ->and($run['count'])->toBe(4)
             ->and($run['export_summary']['tcpa_scrub'])->toBe(['matched' => 2, 'invalid_phone' => 0])
             ->and($run['export_summary']['report'])->toMatchArray(['newest_tu_file' => '2026-12-08', 'net_new' => 3, 'non_net_new' => 1, 'litigator_drop_offs' => 2])
-            ->and(array_keys($logged['seconds']))->toBe(['total', 'reading', 'mailer_ids', 'contacts', 'screening', 'tu_history', 'writing', 'upload', 'marking_sent'])
+            ->and(array_keys($logged['seconds']))->toBe(['total', 'reading', 'mailer_ids', 'contacts', 'screening', 'tu_details', 'writing', 'upload', 'marking_sent'])
             ->and(array_filter($logged['seconds'], static fn (mixed $spent): bool => ! is_float($spent) || $spent < 0))->toBe([]);
     } finally {
         Carbon::setTestNow();
@@ -2663,3 +2663,204 @@ test('one step may read enough people to fill a screened file where about half t
         ->and(BuildProspectList::readCap(200_000, 10_000))->toBe(200_000)
         ->and(BuildProspectList::readCap(10_000, null))->toBe(25_000);
 });
+
+/**
+ * Runs one export job on the people of prospectsReadTwoAtATime() with screening on; the vendor finds $listed listed.
+ * Returns the CSV, the numbers sent to the vendor, the run and the "Prospect list exported." log context.
+ *
+ * @param list<string> $listed
+ * @param array<string, mixed>|null $campaign
+ * @return array{csv: string|null, screened: list<list<string>>, run: array<string, mixed>, logged: array<string, mixed>}
+ */
+function runScreenedListJob(ProspectListRepository $prospects, array $columns, int $rows, array $listed, string $id, string $today, array $filters = ['recent_first' => true], ?array $campaign = null): array
+{
+    $endpoint = 'https://api.tcpalitigatorlist.com/scrub/phones/';
+    $screened = [];
+    $http = new HttpFactory();
+    $http->preventStrayRequests()->fake([$endpoint => static function ($request) use (&$screened, $listed) {
+        $phones = json_decode($request->data()['phones'], true, flags: JSON_THROW_ON_ERROR);
+        $screened[] = $phones;
+
+        return HttpFactory::response(['results' => array_map(static fn (string $phone): array => in_array($phone, $listed, true)
+            ? ['phone_number' => $phone, 'clean' => 0, 'status_array' => ['tcpa']]
+            : ['phone_number' => $phone, 'clean' => 1], $phones)]);
+    }]);
+    Container::getInstance()->instance(TcpaLitigatorScrubber::class, new TcpaLitigatorScrubber($http));
+
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse($today.' 12:00:00', 'America/Los_Angeles'));
+    try {
+        $csv = null;
+        $cache = new CacheRepository(new ArrayStore());
+        $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+            ->andReturnUsing(function (string $path, $stream) use (&$csv): bool {
+                $csv = stream_get_contents($stream);
+
+                return true;
+            });
+        $disk->shouldReceive('put')->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->andReturn(true);
+        $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+        $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+        Storage::swap($storage);
+        $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+        Cache::swap($cacheManager);
+        $logged = [];
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('info')->once()->with('Prospect list exported.', Mockery::on(static function (array $context) use (&$logged): bool {
+            $logged = $context;
+
+            return true;
+        }));
+        Log::swap($logger);
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', $id);
+        $cache->put($key, ['status' => 'pending', ...($campaign === null ? [] : ['campaign' => $campaign])]);
+        (new BuildProspectList($key, 'lendingtower', 'actor', $id, $filters, $columns, $today, $rows, requireTcpaScrub: true))->handle($prospects);
+
+        return ['csv' => $csv, 'screened' => $screened, 'run' => $cache->get($key), 'logged' => $logged];
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+}
+
+/** Gives each of the people 101 to 110 their own TU row (1101 to 1110) with a debt, as live people have. */
+function ownTuRows(SQLiteConnection $db): void
+{
+    foreach (range(101, 110) as $pk) {
+        $db->table('TblProspects')->where('PK', $pk)->update(['Current_Debt_Source_PK' => 1000 + $pk]);
+        $db->table('TblTUData')->where('PK', 1000 + $pk)->update(['derivedFields1_unsecdebtbalance' => 15000.5 + $pk]);
+    }
+}
+
+test('names and the loan amount are read from TU only for the people who pass screening, and the file is the same', function (bool $sortedRead): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.net_new_first' => false, 'prospect-list-builder.sorted_read' => $sortedRead,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass'],
+    ]);
+    $prospects = new class($this->connection) extends ProspectListRepository {
+        /** @var list<list<int>> */
+        public array $tuAsked = [];
+
+        public function __construct(private SQLiteConnection $database) {}
+
+        protected function connection(): ConnectionInterface
+        {
+            return $this->database;
+        }
+
+        protected function exportBatchSize(): int
+        {
+            return 2;
+        }
+
+        protected function tuRows(array $tuPks, array $tuColumns): array
+        {
+            $this->tuAsked[] = $tuPks;
+
+            return parent::tuRows($tuPks, $tuColumns);
+        }
+    };
+    prospectsReadTwoAtATime($this->connection);
+    ownTuRows($this->connection);
+
+    $made = runScreenedListJob($prospects, ['first_name', 'last_name', 'personal_loan_amount', 'mobile_number'], 4, ['5550010200', '5550010400'], 'tu-after', '2026-12-10');
+
+    // Never 1102 or 1104: 102 and 104 dropped on screening.
+    expect($prospects->tuAsked)->toBe([[1101], [1103], [1105, 1106]])
+        ->and($made['screened'])->toBe([['5550010100', '5550010200'], ['5550010300', '5550010400'], ['5550010500', '5550010600']])
+        ->and($made['csv'])->toBe('"first_name","last_name","personal_loan_amount","mobile_number"'."\r\n"
+            .'"Ann","P101","16000","(555) 001-0100"'."\r\n".'"Ann","P103","16000","(555) 001-0300"'."\r\n"
+            .'"Ann","P105","16000","(555) 001-0500"'."\r\n".'"Ann","P106","16000","(555) 001-0600"'."\r\n")
+        ->and($made['run']['count'])->toBe(4);
+})->with(['sorted read' => [true], 'page by page' => [false]]);
+
+test('numbers found listed are remembered, and a later file leaves them out before reading or screening them until they are too old', function (bool $sortedRead): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.net_new_first' => false, 'prospect-list-builder.sorted_read' => $sortedRead,
+        'prospect-list-builder.remember_listed_days' => 90,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass', 'federal_dnc_area_codes' => 'all'],
+    ]);
+    (require __DIR__.'/../../database/prospect-list-migrations/2026_12_14_000001_create_prospect_list_listed_phones_table.php')->up();
+    $db = $this->connection;
+    $prospects = prospectsReadTwoAtATime($db);
+    // Files skip the people the files before them marked as sent, as Sam's do.
+    $filters = ['recent_first' => true, 'suppression' => 'weeks', 'suppression_weeks' => 2];
+
+    // The first file: 102 and 104 are listed, and are remembered.
+    $first = runScreenedListJob($prospects, ['full_name', 'phone'], 3, ['5550010200', '5550010400'], 'first', '2026-12-10', $filters);
+    expect($first['screened'])->toBe([['5550010100', '5550010200'], ['5550010300', '5550010400'], ['5550010500']])
+        ->and($db->table('prospect_list_listed_phones')->orderBy('phone')->get()->map(static fn (object $row): array => (array) $row)->all())->toBe([
+            ['phone' => '5550010200', 'reason' => 'tcpa', 'screened_on' => '2026-12-10'],
+            ['phone' => '5550010400', 'reason' => 'tcpa', 'screened_on' => '2026-12-10'],
+        ])
+        ->and($first['run']['export_summary']['known_listed'])->toBe(0);
+
+    // The next file starts with 102 and 104 (never marked as sent): they are left out without a credit and not counted
+    // as read, so the file reads on to the next people.
+    $next = runScreenedListJob($prospects, ['full_name', 'phone'], 2, [], 'next', '2026-12-11', $filters);
+    expect($next['screened'])->toBe([['5550010600', '5550010700']])
+        ->and($next['csv'])->toBe("\"Full Name\",\"Phone\"\r\n\"Ann P106\",\"5550010600\"\r\n\"Ann P107\",\"5550010700\"\r\n")
+        ->and($next['run']['export_summary']['known_listed'])->toBe(2)
+        ->and($next['logged']['known_listed'])->toBe(2)
+        ->and($next['logged']['rows_offered'])->toBe(2);
+
+    // 91 days later they are screened again (and found clean this time).
+    config(['prospect-list-builder.remember_listed_days' => 90]);
+    $later = runScreenedListJob($prospects, ['full_name', 'phone'], 2, [], 'later', '2027-03-12', $filters);
+    expect($later['screened'][0])->toBe(['5550010100', '5550010200'])
+        ->and($later['run']['export_summary']['known_listed'])->toBe(0);
+
+    // Switched off, nothing is skipped or remembered.
+    $db->table('prospect_list_listed_phones')->delete();
+    $db->table('TblProspects')->where('PK', '>', 100)->update(['Latest_Export_Date' => null, 'Last_SMS_Date' => '2026-07-15']);
+    config(['prospect-list-builder.remember_listed_days' => 0]);
+    $off = runScreenedListJob($prospects, ['full_name', 'phone'], 2, ['5550010100'], 'off', '2027-03-13', $filters);
+    expect($off['screened'][0])->toBe(['5550010100', '5550010200'])
+        ->and($db->table('prospect_list_listed_phones')->count())->toBe(0)
+        ->and($off['run']['export_summary'])->not->toHaveKey('known_listed');
+})->with(['sorted read' => [true], 'page by page' => [false]]);
+
+test('with mailer IDs looked up after screening the file is the same, a person without one is screened and then left out', function (bool $after): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.net_new_first' => false, 'prospect-list-builder.mailer_id_after_screening' => $after,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass'],
+    ]);
+    $db = $this->connection;
+    $prospects = prospectsReadTwoAtATime($db);
+    ownTuRows($db);
+    $db->statement('CREATE TABLE TblMailers (PK INTEGER PRIMARY KEY, Client TEXT, Address TEXT, SMS_Zip5 TEXT, External_ID TEXT, Drop_Name TEXT)');
+    $db->statement('CREATE TABLE TblMarketing (Drop_Name TEXT, Send_Date TEXT)');
+    $db->table('TblMarketing')->insert(['Drop_Name' => 'Fall drop', 'Send_Date' => '2026-10-20 00:00:00.000']);
+    // 103 has no mailer ID.
+    foreach ([101, 102, 104, 105, 106, 107] as $pk) {
+        $db->table('TblMailers')->insert(['PK' => 700 + $pk, 'Client' => "Ann P{$pk}", 'Address' => "{$pk} Main St", 'SMS_Zip5' => '90001',
+            'External_ID' => (string) (9_000_000_000 + $pk), 'Drop_Name' => 'Fall drop']);
+    }
+
+    foreach (['campaign file' => null, 'page columns' => ['first_name', 'last_name', 'mobile_number', 'external_system_id']] as $kind => $columns) {
+        $db->table('TblProspects')->where('PK', '>', 100)->update(['Latest_Export_Date' => null, 'Last_SMS_Date' => '2026-07-15']);
+        $made = $columns === null
+            ? runScreenedListJob($prospects, array_keys(ProspectCampaignCsv::COLUMNS), 3, ['5550010200'], "mailer-$kind", '2026-12-10', campaign: ['source' => 'mailers'])
+            : runScreenedListJob($prospects, $columns, 3, ['5550010200'], "mailer-$kind", '2026-12-10');
+        $lines = array_values(array_filter(explode("\r\n", (string) $made['csv'])));
+        // Only when it is looked up after screening is 103 sent to the vendor (one credit); the rows written are the same.
+        expect($made['screened'])->toBe($after
+                ? [['5550010100', '5550010200'], ['5550010300', '5550010400'], ['5550010500']]
+                : [['5550010100', '5550010200'], ['5550010400'], ['5550010500']])
+            ->and($made['run']['export_summary']['no_mailer_id'])->toBe(1)
+            ->and(count($lines))->toBe(4)
+            ->and(implode('|', $lines))->toContain('9000000101')->toContain('9000000104')->toContain('9000000105')
+            ->and(implode('|', $lines))->not->toContain('P103')->not->toContain('P102');
+    }
+})->with(['before screening (Dec 4 rule)' => [false], 'after screening' => [true]]);

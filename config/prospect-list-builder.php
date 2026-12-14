@@ -16,6 +16,13 @@ return [
     // An export lists its people in order once and then reads them by PK, instead of sorting the whole prospects table
     // again for every 2,000 rows (Dec 14, 2026: 64 s a page, 81% of a 200k file's time). Set to false for the old read.
     'sorted_read' => (bool) env('PROSPECT_LIST_BUILDER_SORTED_READ', true),
+    // Numbers the screening vendor found on the Federal DNC or the litigator list are skipped by later files for this
+    // many days, without paying for them again (Dec 14, 2026: a 25k file paid 37,500 credits re-screening the numbers the
+    // 200k file had just dropped, and wrote 0 rows). 0 = not remembered. Needs the prospect_list_listed_phones table.
+    'remember_listed_days' => (int) env('PROSPECT_LIST_BUILDER_REMEMBER_LISTED_DAYS', 90),
+    // Look up mailer IDs only for the people who pass screening (about a quarter of the read, for about 0.2% more vendor
+    // credits). Off: a person without one is left out before screening (Monther, Dec 4, 2026).
+    'mailer_id_after_screening' => (bool) env('PROSPECT_LIST_BUILDER_MAILER_ID_AFTER_SCREENING', false),
     'allow_exclusion_overrides' => (bool) env('PROSPECT_LIST_BUILDER_ALLOW_EXCLUSION_OVERRIDES', false),
     // Counts and exports are kept in their own cache table, so clearing the app cache on a deploy keeps them.
     'run_store' => env('PROSPECT_LIST_BUILDER_RUN_STORE', 'prospect-lists'),

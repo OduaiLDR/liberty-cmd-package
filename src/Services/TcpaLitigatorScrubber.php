@@ -14,7 +14,21 @@ final class TcpaLitigatorScrubber
 
     private int $nextRequestAt = 0;
 
+    /** @var array<string, string> the numbers the last filter() found listed: 10 digits => federal_dnc or tcpa */
+    private array $listed = [];
+
     public function __construct(private Factory $http) {}
+
+    /**
+     * The numbers the vendor found on the Federal DNC or the litigator list in the last filter() call (10 digits =>
+     * federal_dnc or tcpa), for {@see ProspectListListedPhones}.
+     *
+     * @return array<string, string>
+     */
+    public function listedInLastBatch(): array
+    {
+        return $this->listed;
+    }
 
     /** Exports are screened when the litigator scrub is on or Federal DNC area codes are set. */
     public static function required(): bool
@@ -48,7 +62,13 @@ final class TcpaLitigatorScrubber
             && ! isset($areaCodes[substr($phone, 0, 3)]));
         $phones = $phonesByRow->reject(static fn (?string $phone, int $index): bool => $phone === null || $outsideByRow[$index])
             ->uniqueStrict()->values()->all();
+        $this->listed = [];
         $decisions = $phones === [] ? [] : $this->decisions($phones, $areaCodes !== null);
+        foreach ($decisions as $phone => $decision) {
+            if (! $decision['clean']) {
+                $this->listed[(string) $phone] = $decision['federal_dnc'] ? 'federal_dnc' : 'tcpa';
+            }
+        }
 
         $screened = static fn (?string $phone, int $index): bool => $phone !== null && ! $outsideByRow[$index];
         $eligible = $rows->filter(static fn (object $row, int $index): bool => $screened($phonesByRow[$index], $index)

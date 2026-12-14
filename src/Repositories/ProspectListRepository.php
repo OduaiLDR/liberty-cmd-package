@@ -68,6 +68,14 @@ SQL;
     private ?string $exportedBefore = null;
 
     /**
+     * Set only while eachBatch() reads ({@see self::eachBatch()}): whether the rows carry the TU columns and the mailer
+     * IDs, and which numbers to leave out before anything is read for them.
+     *
+     * @var array{tu_columns: bool, mailer_ids: bool, skip: (callable(list<string>): array<string, true>)|null}
+     */
+    private array $read = ['tu_columns' => true, 'mailer_ids' => true, 'skip' => null];
+
+    /**
      * Where the last read stopped: the last people handed over and taken, in each of the two reads (the net new window,
      * then the whole list). A later part of the request goes on from it, so nobody an earlier part already handed
      * over is read and screened again (Dec 11, 2026: the second part of a 200,000-row file screened the 46,726 numbers
@@ -96,28 +104,112 @@ SQL;
      *
      * $resumeAt is where the part before stopped ({@see self::lastPosition()}): the read goes on from there.
      *
-     * With $historyAfter the rows come without first_seen and last_seen (the people of the net new window excepted, who
-     * have them already), and the caller adds them with addTuHistory() to the rows it keeps: the TU history is only for
-     * the report on the rows written, so the people left out on screening are not looked up (Dec 14, 2026: 6.7 s for
-     * every 2,000 people read).
+     * With $detailsAfter the rows come without what is looked up person by person: first_seen and last_seen (the people
+     * of the net new window excepted, who have them already), the TU columns (names, loan amount and any other TU field)
+     * and, when mailer IDs are looked up after screening ({@see self::mailerIdAfterScreening()}), the External ID. The
+     * caller adds them with addDetails() to the rows it keeps, so the people left out on screening are not looked up
+     * (Dec 14, 2026, the first file on the sorted read: the read by PK took 229 of its 503 s, mostly random reads in the
+     * 90 GB TU table for the names, and the TU history 68 s, for everyone read while about half drop on screening).
+     *
+     * $skipPhones gets the 10-digit numbers of each page before its people are read and returns the ones to leave out
+     * ({@see \Cmd\Reports\Services\ProspectListListedPhones}); they are not read, offered or counted.
      */
-    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
+    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $detailsAfter = false, ?callable $skipPhones = null): void
     {
         $this->exportedBefore = $exportedBefore;
         $this->position = $resumeAt;
+        $this->read = ['tu_columns' => ! $detailsAfter, 'mailer_ids' => ! ($detailsAfter && self::mailerIdAfterScreening()), 'skip' => $skipPhones];
         try {
-            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $historyAfter);
+            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $detailsAfter);
         } finally {
             $this->exportedBefore = null;
+            $this->read = ['tu_columns' => true, 'mailer_ids' => true, 'skip' => null];
         }
     }
 
-    /** Adds first_seen and last_seen (Y-m-d, or null without a TU row) to the rows that do not carry them yet. */
-    public function addTuHistory(Collection $rows): Collection
+    /**
+     * Adds to the rows what eachBatch() with $detailsAfter left out, where a row does not carry it yet: the TU columns
+     * of $columns (from the person's TU row, as the read's join does), the External ID when $columns has it, and with
+     * $history first_seen and last_seen.
+     */
+    public function addDetails(Collection $rows, array $columns, bool $history): Collection
     {
-        $missing = $rows->reject(static fn (object $row): bool => property_exists($row, 'first_seen'))->values();
-        if ($missing->isNotEmpty()) {
-            $this->withTuHistory($missing);
+        if ($rows->isEmpty()) {
+            return $rows;
+        }
+        $tuColumns = self::tuColumns($columns);
+        $missingTu = $tuColumns === [] ? new Collection() : $rows->reject(static fn (object $row): bool => property_exists($row, (string) array_key_first($tuColumns)));
+        if ($missingTu->isNotEmpty()) {
+            $fromTu = static fn (object $row): bool => strcasecmp((string) ($row->loan_source ?? ''), 'TblTUData') === 0 && is_numeric($row->loan_source_pk ?? null);
+            $tuPks = $missingTu->filter($fromTu)->map(static fn (object $row): int => (int) $row->loan_source_pk)->unique()->values()->all();
+            $tuRows = $tuPks === [] ? [] : $this->tuRows($tuPks, array_values(array_unique($tuColumns)));
+            foreach ($missingTu as $row) {
+                $tuRow = $fromTu($row) ? ($tuRows[(int) $row->loan_source_pk] ?? null) : null;
+                foreach ($tuColumns as $column => $tuColumn) {
+                    $row->{$column} = $tuRow?->{$tuColumn} ?? null;
+                }
+            }
+        }
+        if (in_array('external_system_id', $columns, true)) {
+            $missingIds = $rows->reject(static fn (object $row): bool => property_exists($row, 'external_system_id'));
+            if ($missingIds->isNotEmpty()) {
+                $mailerIds = $this->existingMailerIds($missingIds->pluck('prospect_id')->all());
+                foreach ($missingIds as $row) {
+                    $row->external_system_id = isset($mailerIds[$row->prospect_id]) ? trim($mailerIds[$row->prospect_id]) : null;
+                }
+            }
+        }
+        if ($history) {
+            $missing = $rows->reject(static fn (object $row): bool => property_exists($row, 'first_seen'))->values();
+            if ($missing->isNotEmpty()) {
+                $this->withTuHistory($missing);
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
+     * The TU columns of an export (row property => TblTUData column): the TU fields asked for, and the loan amount.
+     *
+     * @return array<string, string>
+     */
+    private static function tuColumns(array $columns): array
+    {
+        $definitions = ProspectListFields::columns();
+        $tu = [];
+        foreach ($columns as $column) {
+            $source = $column === 'personal_loan_amount' ? 't.'.ProspectListFields::TU_DEBT_COLUMN : ($definitions[$column][1] ?? null);
+            if (is_string($source) && str_starts_with($source, 't.')) {
+                $tu[$column] = substr($source, 2);
+            }
+        }
+
+        return $tu;
+    }
+
+    /**
+     * These TU rows (by PK) with these columns, keyed by PK.
+     *
+     * @param list<int> $tuPks
+     * @param list<string> $tuColumns
+     * @return array<int, object>
+     */
+    protected function tuRows(array $tuPks, array $tuColumns): array
+    {
+        $query = $this->table('TblTUData', 't')->select(['t.PK', ...array_map(static fn (string $column): string => 't.'.$column, $tuColumns)]);
+        $database = $query->getConnection();
+        if ($database->getDriverName() === 'sqlsrv') {
+            // One plan for every page: the PKs go in as one JSON value, and each TU row is read straight by its PK.
+            $query->from(new Expression($query->getGrammar()->wrapTable('TblTUData').' AS [t] WITH (FORCESEEK)'))
+                ->joinSub($database->query()->fromRaw('OPENJSON(CAST(? AS nvarchar(max))) AS j', [json_encode($tuPks, JSON_THROW_ON_ERROR)])
+                    ->selectRaw('DISTINCT TRY_CAST(j.[value] AS int) AS PK'), 'ids', 'ids.PK', '=', 't.PK');
+        } else {
+            $query->whereIntegerInRaw('t.PK', $tuPks);
+        }
+        $rows = [];
+        foreach ($this->retryTimedOut(static fn (): Collection => $query->get()) as $row) {
+            $rows[(int) $row->PK] = $row;
         }
 
         return $rows;
@@ -179,6 +271,30 @@ SQL;
         return (bool) config('prospect-list-builder.sorted_read', true);
     }
 
+    /**
+     * Whether an export looks up mailer IDs only for the people who pass screening. Monther, Dec 4, 2026: a person
+     * without one is left out before screening, so no vendor credit is paid for them (about 0.2% of the people read).
+     * Dec 14, 2026: the lookup took 116 of the first sorted file's 503 s, for everyone read. Off unless the runner sets
+     * PROSPECT_LIST_BUILDER_MAILER_ID_AFTER_SCREENING=true.
+     */
+    public static function mailerIdAfterScreening(): bool
+    {
+        return (bool) config('prospect-list-builder.mailer_id_after_screening', false);
+    }
+
+    /** The rows whose number the read's skip ({@see self::eachBatch()}) does not leave out. */
+    private function withoutSkipped(Collection $rows): Collection
+    {
+        $skip = $this->read['skip'];
+        if ($skip === null || $rows->isEmpty()) {
+            return $rows;
+        }
+        $phones = $rows->map(static fn (object $row): ?string => ProspectListFields::usPhoneDigits($row->phone ?? null))->filter()->unique()->values()->all();
+        $skipped = $phones === [] ? [] : $skip($phones);
+
+        return $skipped === [] ? $rows : $rows->reject(static fn (object $row): bool => isset($skipped[ProspectListFields::usPhoneDigits($row->phone ?? null) ?? '']))->values();
+    }
+
     /** Rows read at a time; tests make it small to stop part way. */
     protected function exportBatchSize(): int
     {
@@ -192,21 +308,21 @@ SQL;
         return max($this->exportBatchSize(), min(self::SORTED_LIST_MAX_ROWS, 2 * $rowLimit + $this->exportBatchSize()));
     }
 
-    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history, ?array $resumeAt = null, bool $historyAfter = false): void
+    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history, ?array $resumeAt = null, bool $detailsAfter = false): void
     {
-        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $historyAfter): void {
+        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $detailsAfter): void {
             if (! empty($filters['fresh_mailed'])) {
                 // Newest mailed pulls rank by mail date: they keep no position, and a later part reads them from the start.
                 $this->position = null;
                 $this->eachFreshBatch($filters, $columns, $asOf, $rowLimit,
-                    $history && ! $historyAfter ? fn (Collection $rows): mixed => $consume($this->withTuHistory($rows)) : $consume);
+                    fn (Collection $rows): mixed => $consume($history && ! $detailsAfter ? $this->withTuHistory($this->withoutSkipped($rows)) : $this->withoutSkipped($rows)));
 
                 return;
             }
 
             $batchSize = $this->exportBatchSize();
             $remaining = $rowLimit;
-            $prepare = $history && ! $historyAfter ? $this->withTuHistory(...) : null;
+            $prepare = $history && ! $detailsAfter ? $this->withTuHistory(...) : null;
             $offered = [];
             // A later part keeps the first part's choice, whatever the setting says now: its position names the newest TU
             // file only when net new people came first. It keeps that file too, so net new means the same in every part.
@@ -305,7 +421,7 @@ SQL;
                 }
                 $after = $rows->last();
                 $more = $rows->count() >= $size;
-                yield [$rows, $after, $more];
+                yield [$this->withoutSkipped($rows), $after, $more];
                 if (! $more) {
                     return;
                 }
@@ -339,7 +455,8 @@ SQL;
                 $after = (object) ($byDate
                     ? ['record_date' => $last[1] === '' ? null : $last[1], 'prospect_id' => (int) $last[0]]
                     : ['prospect_id' => (int) $last[0]]);
-                $rows = $this->rowsInListOrder(clone $query, array_map(static fn (array $key): int => (int) $key[0], $keys), $filters, $columns);
+                $keys = $this->withoutSkippedKeys($keys);
+                $rows = $keys === [] ? new Collection() : $this->rowsInListOrder(clone $query, array_map(static fn (array $key): int => (int) $key[0], $keys), $filters, $columns);
                 yield [$rows, $after, ! $lastList || $read < $listed];
             }
             if ($lastList) {
@@ -356,7 +473,8 @@ SQL;
      */
     private function listInOrder(Builder $people, array $filters, array $order, ?object $after, int $size): array
     {
-        $ranked = $this->orderRecordPage($people->select('p.PK as prospect_id'), $order, $size, $after);
+        // With a skip the list holds the numbers too (the columnstore has them), so a skipped person is never read.
+        $ranked = $this->orderRecordPage($people->select($this->read['skip'] === null ? ['p.PK as prospect_id'] : ['p.PK as prospect_id', 'p.Phone as phone']), $order, $size, $after);
         $database = $ranked->getConnection();
         $sql = $ranked->toSql();
         if ($database->getDriverName() === 'sqlsrv' && isset($filters['date_from'])) {
@@ -369,7 +487,7 @@ SQL;
             $listed = 0;
             // Read to the end before the next query: production connections disable MARS.
             foreach ($database->cursor($sql, $ranked->getBindings()) as $row) {
-                if ($list->fputcsv([(int) $row->prospect_id, $row->record_date ?? null], escape: '') === false) {
+                if ($list->fputcsv([(int) $row->prospect_id, $row->record_date ?? null, $row->phone ?? null], escape: '') === false) {
                     throw new RuntimeException('Unable to store the prospect list order.');
                 }
                 $listed++;
@@ -377,6 +495,28 @@ SQL;
 
             return [$list, $listed];
         });
+    }
+
+    /**
+     * The list entries (PK, date, number) whose number the read's skip does not leave out.
+     *
+     * @param list<array<int, string|null>> $keys
+     * @return list<array<int, string|null>>
+     */
+    private function withoutSkippedKeys(array $keys): array
+    {
+        $skip = $this->read['skip'];
+        if ($skip === null) {
+            return $keys;
+        }
+        $digits = array_map(static fn (array $key): ?string => ProspectListFields::usPhoneDigits($key[2] ?? null), $keys);
+        $phones = array_values(array_unique(array_filter($digits, static fn (?string $phone): bool => $phone !== null)));
+        $skipped = $phones === [] ? [] : $skip($phones);
+        if ($skipped === []) {
+            return $keys;
+        }
+
+        return array_values(array_filter($keys, static fn (array $key, int $index): bool => ! isset($skipped[$digits[$index] ?? '']), ARRAY_FILTER_USE_BOTH));
     }
 
     /**
@@ -850,19 +990,28 @@ SQL;
             $fields[] = 'p.Client as name_fallback';
         }
         $needsTu = false;
+        $tuLink = false;
         $definitions = ProspectListFields::columns();
         foreach ($columns as $column) {
             if ($column === 'personal_loan_amount') {
-                $fields[] = 'p.Current_Debt_Source as loan_source';
-                $fields[] = 'p.Current_Debt_Source_PK as loan_source_pk';
+                $tuLink = true;
                 continue;
             }
             $source = $definitions[$column][1];
             if ($source === null) {
                 continue;
             }
+            if (! $this->read['tu_columns'] && str_starts_with($source, 't.')) {
+                // Read later for the people kept (addDetails), through the person's TU link.
+                $tuLink = true;
+                continue;
+            }
             $fields[] = "$source as $column";
             $needsTu = $needsTu || str_starts_with($source, 't.');
+        }
+        if ($tuLink) {
+            $fields[] = 'p.Current_Debt_Source as loan_source';
+            $fields[] = 'p.Current_Debt_Source_PK as loan_source_pk';
         }
 
         return $this->filtered($filters, $asOf, $needsTu, $matchMail)->select($fields);
@@ -887,13 +1036,14 @@ SQL;
             $rows = $this->retryTimedOut(fn (): Collection => $query->get());
         }
 
-        if (in_array('external_system_id', $columns, true)) {
+        // A read with details after screening leaves these to addDetails() for the people kept.
+        if ($this->read['mailer_ids'] && in_array('external_system_id', $columns, true)) {
             $mailerIds = $this->existingMailerIds($rows->pluck('prospect_id')->all());
             foreach ($rows as $row) {
                 $row->external_system_id = isset($mailerIds[$row->prospect_id]) ? trim($mailerIds[$row->prospect_id]) : null;
             }
         }
-        if (in_array('personal_loan_amount', $columns, true)) {
+        if ($this->read['tu_columns'] && in_array('personal_loan_amount', $columns, true)) {
             // Resolve this projection after paging to avoid joining all qualifying prospects to TU.
             $sourceKeys = $rows->where('loan_source', 'TblTUData')->pluck('loan_source_pk')->filter()->unique()->all();
             $debtAmounts = $sourceKeys === [] ? [] : $this->table('TblTUData')->whereIntegerInRaw('PK', $sourceKeys)
