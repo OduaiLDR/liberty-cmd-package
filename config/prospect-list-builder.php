@@ -13,6 +13,9 @@ return [
     // the prioritize net new criteria". Set to false to sort by the page's choice only; a file made in parts keeps the
     // choice of its first part.
     'net_new_first' => (bool) env('PROSPECT_LIST_BUILDER_NET_NEW_FIRST', true),
+    // An export lists its people in order once and then reads them by PK, instead of sorting the whole prospects table
+    // again for every 2,000 rows (Dec 14, 2026: 64 s a page, 81% of a 200k file's time). Set to false for the old read.
+    'sorted_read' => (bool) env('PROSPECT_LIST_BUILDER_SORTED_READ', true),
     'allow_exclusion_overrides' => (bool) env('PROSPECT_LIST_BUILDER_ALLOW_EXCLUSION_OVERRIDES', false),
     // Counts and exports are kept in their own cache table, so clearing the app cache on a deploy keeps them.
     'run_store' => env('PROSPECT_LIST_BUILDER_RUN_STORE', 'prospect-lists'),

@@ -1678,14 +1678,14 @@ test('an export that stops on a database timeout keeps and marks the rows it alr
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
         {
             parent::eachBatch($filters, $columns, $asOf, $rowLimit, function (Collection $rows) use ($consume): int|false|null {
                 if ($this->scenario === 'after two rows') {
                     $consume($rows->take(2)->values());
                 }
                 throw new PDOException('SQLSTATE[HYT00]: [Microsoft][ODBC Driver 18 for SQL Server]Query timeout expired');
-            }, $history, $exportedBefore, $resumeAt);
+            }, $history, $exportedBefore, $resumeAt, $historyAfter);
         }
     };
 
@@ -1802,7 +1802,7 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
             return $this->database;
         }
 
-        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
+        public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
         {
             $this->skipDates[] = $exportedBefore;
             $this->resumes[] = $resumeAt;
@@ -1814,7 +1814,7 @@ function prospectsThatRunOutOfTime(SQLiteConnection $connection, string $stop): 
                 Carbon::setTestNow(Carbon::now()->addSeconds(BuildProspectList::EXPORT_TIMEOUT_SECONDS));
 
                 return $consume($rows->slice(2)->values());
-            }, $history, $exportedBefore, $resumeAt);
+            }, $history, $exportedBefore, $resumeAt, $historyAfter);
         }
     };
 }
@@ -2349,7 +2349,7 @@ test('the continue command only shows what it would do unless confirmed, and ref
  * Six people in the net new window of the newest TU file (2026-12-08), the odd ones net new, and four older ones, plus
  * the list the tests start with; read two at a time so a part can stop part way through each read.
  */
-function prospectsReadTwoAtATime(SQLiteConnection $connection): ProspectListRepository
+function prospectsReadTwoAtATime(SQLiteConnection $connection, ?int $listSize = null): ProspectListRepository
 {
     $person = static fn (int $pk, string $createdAt, bool $netNew): array => [$connection->table('TblProspects')->insert([
         'PK' => $pk, 'Client' => "Ann P{$pk}", 'Address' => "{$pk} Main St", 'Zip' => '90001', 'Phone' => '55500'.$pk.'00',
@@ -2367,8 +2367,11 @@ function prospectsReadTwoAtATime(SQLiteConnection $connection): ProspectListRepo
         $person($pk, sprintf('2026-11-25 %02d:00:00', 20 - $index), false);
     }
 
-    return new class($connection) extends ProspectListRepository {
-        public function __construct(private SQLiteConnection $database) {}
+    return new class($connection, $listSize) extends ProspectListRepository {
+        /** @var list<list<int>> the people each TU history lookup asked for */
+        public array $historyAsked = [];
+
+        public function __construct(private SQLiteConnection $database, private ?int $listSize) {}
 
         protected function connection(): ConnectionInterface
         {
@@ -2379,6 +2382,18 @@ function prospectsReadTwoAtATime(SQLiteConnection $connection): ProspectListRepo
         {
             return 2;
         }
+
+        protected function sortedListSize(int $rowLimit): int
+        {
+            return $this->listSize ?? parent::sortedListSize($rowLimit);
+        }
+
+        public function tuHistory(array $prospectIds): array
+        {
+            $this->historyAsked[] = array_map(intval(...), $prospectIds);
+
+            return parent::tuHistory($prospectIds);
+        }
     };
 }
 
@@ -2388,7 +2403,7 @@ function prospectsReadTwoAtATime(SQLiteConnection $connection): ProspectListRepo
  *
  * @return array{0: list<int>, 1: list<list<int>>} the people handed over in order, and per part
  */
-function readInParts(ProspectListRepository $prospects, ?int $parts, ?array $from = null): array
+function readInParts(ProspectListRepository $prospects, ?int $parts, ?array $from = null, array $filters = ['recent_first' => true]): array
 {
     $handed = [];
     $perPart = [];
@@ -2396,7 +2411,7 @@ function readInParts(ProspectListRepository $prospects, ?int $parts, ?array $fro
     for ($part = 0; $part < 50; $part++) {
         $seen = [];
         $calls = 0;
-        $prospects->eachBatch(['recent_first' => true], ['full_name'], Carbon::parse('2026-12-10'), 100,
+        $prospects->eachBatch($filters, ['full_name'], Carbon::parse('2026-12-10'), 100,
             function (Collection $rows) use (&$seen, &$calls, $parts): int|false {
                 if ($parts !== null && $calls >= $parts) {
                     return false;
@@ -2489,4 +2504,162 @@ test('with net new first switched off a file goes newest first only, and a file 
     [$started, $position] = $firstPart();
     config(['prospect-list-builder.net_new_first' => false]);
     expect([...$started, ...readInParts($prospects, 2, $position)[0]])->toBe($netNewFirst);
+});
+
+test('the sorted read lists the people once and reads them by PK, in the same order as page by page, over several lists and parts', function (bool $netNewFirst, bool $recentFirst): void {
+    config(['prospect-list-builder.net_new_first' => $netNewFirst]);
+    $filters = $recentFirst ? ['recent_first' => true] : [];
+    // Lists of 3 people, read 2 at a time: a list ends inside a page and the read needs many lists.
+    $prospects = prospectsReadTwoAtATime($this->connection, 3);
+    config(['prospect-list-builder.sorted_read' => false]);
+    [$pageByPage] = readInParts($prospects, null, null, $filters);
+    config(['prospect-list-builder.sorted_read' => true]);
+    [$sorted] = readInParts($prospects, null, null, $filters);
+    expect(ProspectListRepository::sortedRead())->toBeTrue()
+        ->and($sorted)->toBe($pageByPage)
+        ->and(count($sorted))->toBe(15)
+        ->and(count(array_unique($sorted)))->toBe(15);
+    foreach ([1, 2, 3] as $handoversAPart) {
+        expect(readInParts($prospects, $handoversAPart, null, $filters)[0])->toBe($pageByPage);
+    }
+
+    // With the list size an export uses, the prospects table is sorted once a read (the net new window is a read of its
+    // own), not once a page: Dec 14, 2026, each sort of a 200k file's pages took 64 s.
+    $sorts = function (bool $sortedRead) use ($filters): int {
+        config(['prospect-list-builder.sorted_read' => $sortedRead]);
+        $this->connection->enableQueryLog();
+        $this->connection->flushQueryLog();
+        readInParts(prospectsReadTwoAtATime($this->connection), null, null, $filters);
+        $sorted = array_filter($this->connection->getQueryLog(), static fn (array $query): bool => str_contains($query['query'], 'from "TblProspects" as "p"')
+            && str_contains($query['query'], 'order by'));
+        $this->connection->disableQueryLog();
+
+        return count($sorted);
+    };
+    $this->connection->table('TblProspects')->where('PK', '>', 100)->delete();
+    $this->connection->table('TblTUData')->where('PK', '>', 1000)->delete();
+    expect($sorts(true))->toBe($netNewFirst ? 2 : 1);
+    $this->connection->table('TblProspects')->where('PK', '>', 100)->delete();
+    $this->connection->table('TblTUData')->where('PK', '>', 1000)->delete();
+    expect($sorts(false))->toBeGreaterThan(5);
+})->with([
+    'net new first, newest first' => [true, true],
+    'newest first' => [false, true],
+    'net new first, by record number' => [true, false],
+    'by record number' => [false, false],
+]);
+
+test('a person changed after the list was made is left out, as page by page', function (bool $sortedRead): void {
+    config(['prospect-list-builder.sorted_read' => $sortedRead, 'prospect-list-builder.net_new_first' => false]);
+    $db = $this->connection;
+    $prospects = prospectsReadTwoAtATime($db);
+    $seen = [];
+    $prospects->eachBatch(['recent_first' => true, 'suppression' => 'weeks', 'suppression_weeks' => 2], ['full_name'], Carbon::parse('2026-12-10'), 100,
+        static function (Collection $rows) use ($db, &$seen): int {
+            if ($seen === []) {
+                // While this file is made, another one marks 104 as sent and 106 opts out.
+                $db->table('TblProspects')->where('PK', 104)->update(['Latest_Export_Date' => '2026-12-10']);
+                $db->table('TblProspects')->where('PK', 106)->update(['Opt_Out' => 1]);
+            }
+            foreach ($rows as $row) {
+                $seen[] = (int) $row->prospect_id;
+            }
+
+            return 0;
+        });
+
+    expect($seen)->toBe([101, 102, 103, 105, 107, 108, 109, 110, 1, 5, 6, 7, 8]);
+})->with(['sorted read' => [true], 'page by page' => [false]]);
+
+test('the TU history for the report is looked up only for the people who pass screening, and the log says where the time went', function (bool $sortedRead): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture',
+        'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.net_new_first' => false,
+        'prospect-list-builder.sorted_read' => $sortedRead,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass'],
+    ]);
+    $prospects = prospectsReadTwoAtATime($this->connection);
+    // 102 and 104 are on the litigator list; everyone else is clean.
+    $endpoint = 'https://api.tcpalitigatorlist.com/scrub/phones/';
+    $screened = [];
+    $http = new HttpFactory();
+    $http->preventStrayRequests()->fake([$endpoint => static function ($request) use (&$screened) {
+        $phones = json_decode($request->data()['phones'], true, flags: JSON_THROW_ON_ERROR);
+        $screened[] = $phones;
+
+        return HttpFactory::response(['results' => array_map(static fn (string $phone): array => in_array($phone, ['5550010200', '5550010400'], true)
+            ? ['phone_number' => $phone, 'clean' => 0, 'status_array' => ['tcpa']]
+            : ['phone_number' => $phone, 'clean' => 1], $phones)]);
+    }]);
+    Container::getInstance()->instance(TcpaLitigatorScrubber::class, new TcpaLitigatorScrubber($http));
+
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-10 12:00:00', 'America/Los_Angeles'));
+    try {
+        $raw = null;
+        $cache = new CacheRepository(new ArrayStore());
+        $disk = Mockery::mock(\Illuminate\Filesystem\FilesystemAdapter::class);
+        $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.csv'))
+            ->andReturnUsing(function (string $path, $stream) use (&$raw): bool {
+                $raw = stream_get_contents($stream);
+
+                return true;
+            });
+        $disk->shouldReceive('put')->once()->withArgs(static fn (string $path): bool => str_ends_with($path, '.ids'))->andReturn(true);
+        $storage = Mockery::mock(\Illuminate\Filesystem\FilesystemManager::class);
+        $storage->shouldReceive('disk')->with('fixture')->andReturn($disk);
+        Storage::swap($storage);
+        $cacheManager = Mockery::mock(\Illuminate\Cache\CacheManager::class);
+        $cacheManager->shouldReceive('store')->with('prospect-lists')->andReturn($cache);
+        Cache::swap($cacheManager);
+        $logged = null;
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('info')->once()->with('Prospect list exported.', Mockery::on(static function (array $context) use (&$logged): bool {
+            $logged = $context;
+
+            return true;
+        }));
+        Log::swap($logger);
+
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        $cache->put($key, ['status' => 'pending']);
+        (new BuildProspectList($key, 'lendingtower', 'actor', 'export', ['recent_first' => true], ['full_name'], '2026-12-10', 4, requireTcpaScrub: true))
+            ->handle($prospects);
+
+        $run = $cache->get($key);
+        expect($screened)->toBe([['5550010100', '5550010200'], ['5550010300', '5550010400'], ['5550010500', '5550010600']])
+            ->and($raw)->toBe("\"Full Name\"\r\n\"Ann P101\"\r\n\"Ann P103\"\r\n\"Ann P105\"\r\n\"Ann P106\"\r\n")
+            // Never 102 or 104: they dropped on screening, and the report only counts the rows written.
+            ->and($prospects->historyAsked)->toBe([[101], [103], [105, 106]])
+            ->and($run['count'])->toBe(4)
+            ->and($run['export_summary']['tcpa_scrub'])->toBe(['matched' => 2, 'invalid_phone' => 0])
+            ->and($run['export_summary']['report'])->toMatchArray(['newest_tu_file' => '2026-12-08', 'net_new' => 3, 'non_net_new' => 1, 'litigator_drop_offs' => 2])
+            ->and(array_keys($logged['seconds']))->toBe(['total', 'reading', 'mailer_ids', 'contacts', 'screening', 'tu_history', 'writing', 'upload', 'marking_sent'])
+            ->and(array_filter($logged['seconds'], static fn (mixed $spent): bool => ! is_float($spent) || $spent < 0))->toBe([]);
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+})->with(['sorted read' => [true], 'page by page' => [false]]);
+
+test('one step may read enough people to fill a screened file where about half the numbers drop, and no more', function (): void {
+    // Sam's 200k file: about 47% of the numbers drop on the Federal DNC (Dec 10, 2026), so it reads about 380,000 people.
+    expect(BuildProspectList::readCap(200_000, 200_000))->toBe(500_000)
+        ->and(BuildProspectList::readCap(200_000, 200_000))->toBeGreaterThan(intdiv(200_000 * 100, 53))
+        // A later part with the rows still missing.
+        ->and(BuildProspectList::readCap(146_717, 200_000))->toBe(366_792)
+        // The screened-row limit raised for a 500k file.
+        ->and(BuildProspectList::readCap(500_000, 500_000))->toBe(1_250_000)
+        // A small file still gets 2,000 people to replace the rows left out.
+        ->and(BuildProspectList::readCap(4, 200_000))->toBe(2_004)
+        // Never more than 2.5 people a row of the screened-row limit, and never fewer than the rows asked.
+        ->and(BuildProspectList::readCap(9_000, 10_000))->toBe(22_500)
+        ->and(BuildProspectList::readCap(200_000, 10_000))->toBe(200_000)
+        ->and(BuildProspectList::readCap(10_000, null))->toBe(25_000);
 });

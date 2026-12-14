@@ -179,14 +179,7 @@ final class BuildProspectList implements ShouldQueue
         }
         // Jobs already queued before this change have no requested size.
         $target = $this->rowLimit ?? 10_000;
-        // Rows left out (no mailer ID, no US mobile, screening) are replaced by the next people, up to this many in all:
-        // every screened number costs a vendor credit, so a list where most rows drop cannot use up the credits.
-        $readCap = $target + max(2_000, intdiv($target, 2));
-        $maxScreened = $scrubber === null ? null : TcpaLitigatorScrubber::maxExportRows();
-        if ($maxScreened !== null) {
-            // The runner's limit on screened rows (vendor credits) holds for the replacements too.
-            $readCap = max($target, min($readCap, $maxScreened));
-        }
+        $readCap = self::readCap($target, $scrubber === null ? null : TcpaLitigatorScrubber::maxExportRows());
         $offered = 0;
         // Every step of one request reads in the same order: by the rows asked in all, not by what is still missing.
         $requested = $this->continuation['requested'] ?? $target;
@@ -200,13 +193,17 @@ final class BuildProspectList implements ShouldQueue
         $stampedOn = now('America/Los_Angeles');
         // A later part goes on where the part before stopped reading, so nobody it read is read and screened again.
         $resumeAt = $before === null ? null : ($this->continuation['position'] ?? $this->positionAfterFile($prospects, $before));
+        // Where this step's time went, in seconds, for the log (Dec 14, 2026: a 200k file took 5 h 45 min).
+        $seconds = ['mailer_ids' => 0.0, 'contacts' => 0.0, 'screening' => 0.0, 'tu_history' => 0.0, 'writing' => 0.0];
+        $started = hrtime(true);
+        $since = static fn (int $start): float => (hrtime(true) - $start) / 1e9;
         try {
             if ($stamp && ($idStream = tmpfile()) === false) {
                 throw new RuntimeException('Unable to track prospect list history.');
             }
             try {
                 $prospects->eachBatch($this->filters, $queryColumns, $asOf, $target,
-                    function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $requireListedMailerId, $mobileIndex, $prospects, $readCap, $report, $readUntil, $rowsBefore, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId, &$existingContacts, &$stoppedEarly): int|false {
+                    function (Collection $rows) use ($columns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $useExistingMailerIds, $requireListedMailerId, $mobileIndex, $prospects, $readCap, $report, $readUntil, $rowsBefore, $history, $since, &$seconds, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$noMailerId, &$existingContacts, &$stoppedEarly): int|false {
                         if ($offered >= $readCap) {
                             return false;
                         }
@@ -217,7 +214,9 @@ final class BuildProspectList implements ShouldQueue
                         }
                         $rows = $rows->take($readCap - $offered)->values();
                         $offered += $rows->count();
+                        $start = hrtime(true);
                         $mailerIds = $useExistingMailerIds ? $prospects->existingMailerIds($rows->pluck('prospect_id')->all()) : [];
+                        $seconds['mailer_ids'] += $since($start);
                         if ($useExistingMailerIds) {
                             // A campaign row needs the person's mailer ID (Monther, Dec 4, 2026: "all mailer ids"). A person without
                             // one is left out before screening and the next person takes the place.
@@ -231,6 +230,7 @@ final class BuildProspectList implements ShouldQueue
                         }
                         // A number that already belongs to a contact of any company is never sent (Sam, Dec 7, 2026). Checked before
                         // screening, so it costs no vendor credit; the next person takes the place.
+                        $start = hrtime(true);
                         $phones = $rows->map(static fn (object $row): ?string => ProspectListFields::usPhoneDigits($row->phone ?? null))->filter()->values()->all();
                         $known = $phones === [] ? [] : $prospects->existingContactPhones($phones);
                         if ($known !== []) {
@@ -238,14 +238,24 @@ final class BuildProspectList implements ShouldQueue
                             $existingContacts += $rows->count() - $notKnown->count();
                             $rows = $notKnown;
                         }
+                        $seconds['contacts'] += $since($start);
                         if ($scrubber !== null && $rows->isNotEmpty()) {
+                            $start = hrtime(true);
                             $scrubbed = $scrubber->filter($rows);
+                            $seconds['screening'] += $since($start);
                             $rows = $scrubbed['rows'];
                             unset($scrubbed['rows']);
                             foreach ($scrubbed as $reason => $dropped) {
                                 $scrubSummary[$reason] = ($scrubSummary[$reason] ?? 0) + $dropped;
                             }
                         }
+                        if ($history && $rows->isNotEmpty()) {
+                            // The TU history is for the report on the rows written: only the people still in are looked up.
+                            $start = hrtime(true);
+                            $rows = $prospects->addTuHistory($rows->values());
+                            $seconds['tu_history'] += $since($start);
+                        }
+                        $start = hrtime(true);
                         $writtenIds = [];
                         foreach ($rows as $row) {
                             $cells = $campaign === null
@@ -282,9 +292,10 @@ final class BuildProspectList implements ShouldQueue
                             $this->writeRow($idStream, $writtenIds);
                         }
                         ProspectListExports::progress($this->key, $rowsBefore + $count);
+                        $seconds['writing'] += $since($start);
 
                         return count($writtenIds);
-                    }, $history, $this->continuation['exported_before'] ?? null, $resumeAt);
+                    }, $history, $this->continuation['exported_before'] ?? null, $resumeAt, historyAfter: true);
             } catch (Throwable $error) {
                 // Dec 8, 2026: a database timeout stopped a 100k file after 56 minutes and threw away 43,561 screened rows,
                 // with their vendor credits. Rows already written stay: the file is finished with them and marked as stopped
@@ -299,13 +310,18 @@ final class BuildProspectList implements ShouldQueue
                     'error' => $error::class, 'code' => $error->getCode(),
                 ]);
             }
+            $read = $since($started);
+            $start = hrtime(true);
             $fileCount = $files->finish(allowEmpty: $scrubber === null && $campaign === null);
+            $seconds['upload'] = $since($start);
 
+            $start = hrtime(true);
             if (is_resource($idStream) && $count > 0) {
                 rewind($idStream);
                 ProspectListExports::heartbeat($this->key);
                 $prospects->stamp($this->idBatches($idStream), $stampedOn);
             }
+            $seconds['marking_sent'] = $since($start);
         } catch (Throwable $error) {
             try {
                 $files->discard();
@@ -359,6 +375,10 @@ final class BuildProspectList implements ShouldQueue
             'report' => $summary['report'],
             'file_count' => $fileCount, 'rows_per_file' => $rowsPerFile,
             'stopped_early' => $stoppedEarly,
+            // Reading the people from the database is what is left of the read once the checks are taken out.
+            'seconds' => ['total' => round($since($started), 1),
+                'reading' => round($read - $seconds['mailer_ids'] - $seconds['contacts'] - $seconds['screening'] - $seconds['tu_history'] - $seconds['writing'], 1),
+                ...array_map(static fn (float $spent): float => round($spent, 1), $seconds)],
         ]);
 
         arsort($summary['states']);
@@ -391,6 +411,24 @@ final class BuildProspectList implements ShouldQueue
         }
 
         return $stopped;
+    }
+
+    /**
+     * How many people one step may read for $target rows. Rows left out (no mailer ID, no US mobile, screening) are
+     * replaced by the next people, up to this many in all: every screened number costs a vendor credit, so a list where
+     * most rows drop cannot use up the credits. The runner's limit on screened rows ($maxScreened, vendor credits) holds
+     * for the replacements too, at the same rate.
+     *
+     * About 47% of the numbers drop on the Federal DNC (Dec 10, 2026: 46,653 of 100,209), so a file reads about 1.9
+     * people a row: a step may read 2.5 a row. Until Dec 14, 2026 it was 1.5 a row and at most $maxScreened (200,000)
+     * people, which a 200k file only got past because each 1 h 42 min step started its own count; once a step reads
+     * fast (the sorted read), one step reaches the cap and a 200k file would end near 106,000 rows.
+     */
+    public static function readCap(int $target, ?int $maxScreened): int
+    {
+        $cap = $target + max(2_000, intdiv($target * 3, 2));
+
+        return $maxScreened === null ? $cap : max($target, min($cap, intdiv($maxScreened * 5, 2)));
     }
 
     /**

@@ -8,6 +8,7 @@ use Cmd\Reports\Services\ProspectListFields;
 use Cmd\Reports\Services\SmsPhoneNumbersSql;
 use Cmd\Reports\Services\SmsReceivedDates;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\Query\Expression;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -28,6 +29,9 @@ class ProspectListRepository extends SqlSrvRepository
 
     /** A TU file can be imported a few days after its own date, so its people are looked for from a few days earlier. */
     private const NET_NEW_WINDOW_DAYS = 3;
+
+    /** The most people one sorted list holds; a read that needs more lists the next ones after the last. */
+    private const SORTED_LIST_MAX_ROWS = 1_000_000;
 
     /** Seconds to wait before each new try of an export read that timed out; after the last, the error stands. */
     private const TIMEOUT_RETRY_PAUSES = [30, 90];
@@ -91,16 +95,32 @@ SQL;
      * earlier parts' people are, is skipped even when the user chose no suppression. It is not a user filter.
      *
      * $resumeAt is where the part before stopped ({@see self::lastPosition()}): the read goes on from there.
+     *
+     * With $historyAfter the rows come without first_seen and last_seen (the people of the net new window excepted, who
+     * have them already), and the caller adds them with addTuHistory() to the rows it keeps: the TU history is only for
+     * the report on the rows written, so the people left out on screening are not looked up (Dec 14, 2026: 6.7 s for
+     * every 2,000 people read).
      */
-    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null): void
+    public function eachBatch(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history = false, ?string $exportedBefore = null, ?array $resumeAt = null, bool $historyAfter = false): void
     {
         $this->exportedBefore = $exportedBefore;
         $this->position = $resumeAt;
         try {
-            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt);
+            $this->readBatches($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $historyAfter);
         } finally {
             $this->exportedBefore = null;
         }
+    }
+
+    /** Adds first_seen and last_seen (Y-m-d, or null without a TU row) to the rows that do not carry them yet. */
+    public function addTuHistory(Collection $rows): Collection
+    {
+        $missing = $rows->reject(static fn (object $row): bool => property_exists($row, 'first_seen'))->values();
+        if ($missing->isNotEmpty()) {
+            $this->withTuHistory($missing);
+        }
+
+        return $rows;
     }
 
     /**
@@ -149,27 +169,44 @@ SQL;
         return (bool) config('prospect-list-builder.net_new_first', true);
     }
 
+    /**
+     * Whether an export lists its people once, in order, and then reads them by PK. Dec 14, 2026 (Query Store, the 200k
+     * file running that day): each 2,000-row page sorted the whole list again, scanning the 39.9M-row prospects index for
+     * the names, 64 s a page and 81% of the file's time. PROSPECT_LIST_BUILDER_SORTED_READ=false goes back to that read.
+     */
+    public static function sortedRead(): bool
+    {
+        return (bool) config('prospect-list-builder.sorted_read', true);
+    }
+
     /** Rows read at a time; tests make it small to stop part way. */
     protected function exportBatchSize(): int
     {
         return self::EXPORT_BATCH_SIZE;
     }
 
-    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history, ?array $resumeAt = null): void
+    /** How many people one sorted list holds for a read of this many rows; tests make it small to list in several goes. */
+    protected function sortedListSize(int $rowLimit): int
     {
-        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt): void {
+        // Rows left out (screening, no mailer ID, contacts) are replaced by the next people: about two read a row written.
+        return max($this->exportBatchSize(), min(self::SORTED_LIST_MAX_ROWS, 2 * $rowLimit + $this->exportBatchSize()));
+    }
+
+    private function readBatches(array $filters, array $columns, Carbon $asOf, int $rowLimit, callable $consume, bool $history, ?array $resumeAt = null, bool $historyAfter = false): void
+    {
+        $this->withQueryTimeout(240, function () use ($filters, $columns, $asOf, $rowLimit, $consume, $history, $resumeAt, $historyAfter): void {
             if (! empty($filters['fresh_mailed'])) {
                 // Newest mailed pulls rank by mail date: they keep no position, and a later part reads them from the start.
                 $this->position = null;
                 $this->eachFreshBatch($filters, $columns, $asOf, $rowLimit,
-                    $history ? fn (Collection $rows): mixed => $consume($this->withTuHistory($rows)) : $consume);
+                    $history && ! $historyAfter ? fn (Collection $rows): mixed => $consume($this->withTuHistory($rows)) : $consume);
 
                 return;
             }
 
             $batchSize = $this->exportBatchSize();
             $remaining = $rowLimit;
-            $prepare = $history ? $this->withTuHistory(...) : null;
+            $prepare = $history && ! $historyAfter ? $this->withTuHistory(...) : null;
             $offered = [];
             // A later part keeps the first part's choice, whatever the setting says now: its position names the newest TU
             // file only when net new people came first. It keeps that file too, so net new means the same in every part.
@@ -180,17 +217,14 @@ SQL;
             $earlierWindow = $latest === null ? null : ($resumeAt['window_last'] ?? null);
             $windowLast = $earlierWindow;
             $windowRead = (int) ($resumeAt['window_read'] ?? 0);
-            if ($latest !== null && ($resumeAt['phase'] ?? 'window') === 'window') {
+            if ($latest !== null && ($resumeAt['phase'] ?? 'window') === 'window' && $remaining > 0 && $windowRead < self::NET_NEW_WINDOW_MAX_ROWS) {
                 $window = $this->exportQuery($filters, $columns, $asOf)->where('p.Creation_Date', '>=', $windowFrom);
-                $lastRow = $windowLast === null ? null : (object) $windowLast;
-                while ($remaining > 0 && $windowRead < self::NET_NEW_WINDOW_MAX_ROWS) {
-                    $page = $this->orderRecordPage(clone $window, ['recent_first' => true], $batchSize, $lastRow);
-                    $rows = $this->withTuHistory($this->readExportPage($page, $filters, $columns));
-                    if ($rows->isEmpty()) {
-                        break;
-                    }
+                $windowPeople = $this->filtered($filters, $asOf)->where('p.Creation_Date', '>=', $windowFrom);
+                $pages = $this->pages($window, $windowPeople, $filters, $columns, ['recent_first' => true],
+                    $windowLast === null ? null : (object) $windowLast, static fn (): int => $batchSize, self::NET_NEW_WINDOW_MAX_ROWS);
+                foreach ($pages as [$page, $pageLast, $more]) {
+                    $rows = $this->withTuHistory($page);
                     $windowRead += $rows->count();
-                    $lastRow = $rows->last();
                     $netNew = $rows->filter(static fn (object $row): bool => $row->first_seen !== null && $row->first_seen >= $latest)->values();
                     foreach ($netNew as $row) {
                         $offered[$row->prospect_id] = true;
@@ -203,8 +237,8 @@ SQL;
                         return;
                     }
                     // The whole page is done: a next part reads on after it.
-                    $taken($rows->last());
-                    if ($rows->count() < $batchSize) {
+                    $taken($pageLast);
+                    if (! $more || $remaining <= 0 || $windowRead >= self::NET_NEW_WINDOW_MAX_ROWS) {
                         break;
                     }
                 }
@@ -216,30 +250,163 @@ SQL;
                 $query->addSelect('p.Creation_Date as listed_on');
             }
             $mainLast = ($resumeAt['phase'] ?? null) === 'main' ? ($resumeAt['main_last'] ?? null) : null;
-            $lastRow = $mainLast === null ? null : (object) $mainLast;
             $taken = function (object $row) use (&$windowLast, &$windowRead, $latest, $recentFirst): void {
                 $this->position = ['phase' => 'main', 'latest' => $latest, 'window_last' => $windowLast, 'window_read' => $windowRead,
                     'main_last' => self::positionKey($row, $recentFirst)];
             };
-            while ($remaining > 0) {
-                // Net new people already handed over are skipped, so read whole pages past them.
-                $pageSize = $offered === [] && $earlierWindow === null ? min($batchSize, $remaining) : $batchSize;
-                $page = $this->orderRecordPage(clone $query, $filters, $pageSize, $lastRow);
-                $rows = $this->readExportPage($page, $filters, $columns);
-                if ($rows->isEmpty()) {
-                    return;
-                }
-                $lastRow = $rows->last();
+            if ($remaining <= 0) {
+                return;
+            }
+            // Net new people already handed over are skipped, so read whole pages past them.
+            $pageSize = static function () use (&$offered, &$remaining, $earlierWindow, $batchSize): int {
+                return $offered === [] && $earlierWindow === null ? min($batchSize, $remaining) : $batchSize;
+            };
+            $pages = $this->pages($query, $this->filtered($filters, $asOf), $filters, $columns, $filters,
+                $mainLast === null ? null : (object) $mainLast, $pageSize, $this->sortedListSize($rowLimit));
+            foreach ($pages as [$rows, $pageLast, $more]) {
                 $rest = $offered === [] ? $rows : $rows->reject(static fn (object $row): bool => isset($offered[$row->prospect_id]))->values();
                 if ($earlierWindow !== null) {
                     $rest = $this->withoutEarlierNetNew($rest, (object) $earlierWindow, (string) $windowFrom, (string) $latest);
                 }
-                if (($rest->isNotEmpty() && ! $this->offer($rest, $remaining, $consume, $prepare, $taken)) || $rows->count() < $pageSize) {
+                if (($rest->isNotEmpty() && ! $this->offer($rest, $remaining, $consume, $prepare, $taken)) || ! $more) {
                     return;
                 }
-                $taken($rows->last());
+                $taken($pageLast);
+                if ($remaining <= 0) {
+                    return;
+                }
             }
         });
+    }
+
+    /**
+     * The pages of one read, in the file's order: each page's rows, its last person (where the page after it starts)
+     * and whether more may follow.
+     *
+     * With the sorted read ({@see self::sortedRead()}) the people are listed once in order, up to $listSize at a time,
+     * and each page is then read straight by PK with every filter checked again, so someone changed since the list was
+     * made (marked as sent, opted out) is left out. A page can then come back with fewer rows than it asked for, or none,
+     * while more follow. Without it every page is its own ordered query on the whole list.
+     *
+     * @param Builder $query the export rows (exportQuery), without order
+     * @param Builder $people the same people (filtered), for the list
+     * @param array{recent_first?: mixed} $order
+     * @param callable(): int $pageSize
+     * @return \Generator<int, array{0: Collection, 1: object, 2: bool}>
+     */
+    private function pages(Builder $query, Builder $people, array $filters, array $columns, array $order, ?object $after, callable $pageSize, int $listSize): \Generator
+    {
+        if (! self::sortedRead()) {
+            while (true) {
+                $size = $pageSize();
+                $rows = $this->readExportPage($this->orderRecordPage(clone $query, $order, $size, $after), $filters, $columns);
+                if ($rows->isEmpty()) {
+                    return;
+                }
+                $after = $rows->last();
+                $more = $rows->count() >= $size;
+                yield [$rows, $after, $more];
+                if (! $more) {
+                    return;
+                }
+            }
+        }
+
+        $byDate = ! empty($order['recent_first']);
+        if ($byDate) {
+            // A position of the read is the person's date and PK, as in the read without the list.
+            $query = (clone $query)->addSelect('p.Creation_Date as record_date');
+        }
+        $listSize = max(1, $listSize);
+        while (true) {
+            [$list, $listed] = $this->listInOrder(clone $people, $filters, $order, $after, $listSize);
+            if ($listed === 0) {
+                return;
+            }
+            $lastList = $listed < $listSize;
+            $list->rewind();
+            for ($read = 0; $read < $listed;) {
+                $size = max(1, $pageSize());
+                $keys = [];
+                while (count($keys) < $size && $read < $listed && is_array($entry = $list->fgetcsv(escape: '')) && $entry !== [null]) {
+                    $keys[] = $entry;
+                    $read++;
+                }
+                if ($keys === []) {
+                    throw new RuntimeException('The prospect list order could not be read back.');
+                }
+                $last = $keys[array_key_last($keys)];
+                $after = (object) ($byDate
+                    ? ['record_date' => $last[1] === '' ? null : $last[1], 'prospect_id' => (int) $last[0]]
+                    : ['prospect_id' => (int) $last[0]]);
+                $rows = $this->rowsInListOrder(clone $query, array_map(static fn (array $key): int => (int) $key[0], $keys), $filters, $columns);
+                yield [$rows, $after, ! $lastList || $read < $listed];
+            }
+            if ($lastList) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * The next $size people of the read after $after, in its order: one query on the prospects table's own columns
+     * (the List Builder count index holds them all), stored in a temp file.
+     *
+     * @return array{0: SplTempFileObject, 1: int} the list (PK, date) and how many it holds
+     */
+    private function listInOrder(Builder $people, array $filters, array $order, ?object $after, int $size): array
+    {
+        $ranked = $this->orderRecordPage($people->select('p.PK as prospect_id'), $order, $size, $after);
+        $database = $ranked->getConnection();
+        $sql = $ranked->toSql();
+        if ($database->getDriverName() === 'sqlsrv' && isset($filters['date_from'])) {
+            // As readExportPage: a small TOP can select a PK scan through older rows before reaching a recent date range.
+            $sql .= " OPTION (USE HINT('DISABLE_OPTIMIZER_ROWGOAL'))";
+        }
+
+        return $this->retryTimedOut(function () use ($database, $sql, $ranked): array {
+            $list = new SplTempFileObject();
+            $listed = 0;
+            // Read to the end before the next query: production connections disable MARS.
+            foreach ($database->cursor($sql, $ranked->getBindings()) as $row) {
+                if ($list->fputcsv([(int) $row->prospect_id, $row->record_date ?? null], escape: '') === false) {
+                    throw new RuntimeException('Unable to store the prospect list order.');
+                }
+                $listed++;
+            }
+
+            return [$list, $listed];
+        });
+    }
+
+    /**
+     * The export rows of these people that still pass every filter, in the order given.
+     *
+     * @param list<int> $prospectIds
+     */
+    private function rowsInListOrder(Builder $query, array $prospectIds, array $filters, array $columns): Collection
+    {
+        $database = $query->getConnection();
+        if ($database->getDriverName() === 'sqlsrv') {
+            // One plan for every page: the PKs go in as one JSON value, and each person is read straight by PK.
+            $query->from(new Expression($query->getGrammar()->wrapTable('TblProspects').' AS [p] WITH (FORCESEEK)'))
+                ->joinSub($database->query()->fromRaw('OPENJSON(CAST(? AS nvarchar(max))) AS j', [json_encode($prospectIds, JSON_THROW_ON_ERROR)])
+                    ->selectRaw('DISTINCT TRY_CAST(j.[value] AS int) AS PK'), 'ids', 'ids.PK', '=', 'p.PK');
+        } else {
+            $query->whereIntegerInRaw('p.PK', $prospectIds);
+        }
+        $found = [];
+        foreach ($this->readExportPage($query, $filters, $columns) as $row) {
+            $found[(int) $row->prospect_id] = $row;
+        }
+        $rows = [];
+        foreach ($prospectIds as $prospectId) {
+            if (isset($found[$prospectId])) {
+                $rows[] = $found[$prospectId];
+            }
+        }
+
+        return new Collection($rows);
     }
 
     /**
