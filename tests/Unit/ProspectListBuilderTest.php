@@ -460,7 +460,7 @@ test('export results reconcile with the headers and populated values actually wr
             ->and($rows[0][4])->toBe("'=1+1")
             ->and(array_column($rows, 1))->toBe(array_fill(0, 5, 'mailers'))
             ->and(array_column($rows, 6))->toBe(array_fill(0, 5, '(555) 123-4567'))
-            ->and(array_column($rows, 7))->toBe(['17000', '17000', '17000', '', '17000'])
+            ->and(array_column($rows, 7))->toBe(['17000', '17000', '17000', '20000', '17000'])
             ->and($this->connection->table('TblProspects')->where('PK', 1)->value('Latest_Export_Date'))->toBeNull()
             ->and($run['count'])->toBe(count($rows))
             ->and($run['file_count'])->toBe(count($partSizes))
@@ -474,7 +474,7 @@ test('export results reconcile with the headers and populated values actually wr
                     ['id' => 'tu_blto02_v001name', 'label' => 'BLTO02 V001 Name (BC102S)', 'present' => 4],
                     ['id' => 'debt', 'label' => 'Debt', 'present' => 5],
                     ['id' => 'mobile_number', 'label' => 'mobile_number', 'present' => 5],
-                    ['id' => 'personal_loan_amount', 'label' => 'personal_loan_amount', 'present' => 4],
+                    ['id' => 'personal_loan_amount', 'label' => 'personal_loan_amount', 'present' => 5],
                 ],
                 'states' => ['CA' => 4, 'Blank' => 1],
                 'existing_contacts' => 0,
@@ -532,6 +532,7 @@ test('CSV parts stream three million rows with one million rows in each file', f
 });
 
 test('personal loan amount rounds positive raw TU debt up by exactly one thousand-dollar increment', function (mixed $debt, ?string $amount): void {
+    config(['prospect-list-builder.max_loan_amount' => 0]);
     expect(ProspectListFields::csvCell((object) ['personal_loan_amount' => $debt], 'personal_loan_amount', 'number'))->toBe($amount);
 })->with([
     'below the boundary' => ['999.99', '1000'],
@@ -542,6 +543,38 @@ test('personal loan amount rounds positive raw TU debt up by exactly one thousan
     'zero debt' => ['0.00', null],
     'negative debt' => ['-0.01', null],
 ]);
+
+test('personal loan amount is at most the cap, and without a TU debt it is the debt the Debt filter reads', function (mixed $debt, mixed $fallback, int $cap, ?string $amount): void {
+    config(['prospect-list-builder.max_loan_amount' => $cap]);
+    expect(ProspectListFields::csvCell((object) ['personal_loan_amount' => $debt, 'loan_fallback' => $fallback], 'personal_loan_amount', 'number'))->toBe($amount);
+})->with([
+    'TU debt under the cap' => ['15200.50', '99999', 100000, '16000'],
+    'TU debt at the cap' => ['100000.00', null, 100000, '100000'],
+    'TU debt a cent over the cap' => ['100000.01', null, 100000, '100000'],
+    'TU debt far over the cap' => ['432000', null, 100000, '100000'],
+    'no TU debt' => [null, '15500', 100000, '16000'],
+    'zero TU debt' => ['0.00', '20000', 100000, '20000'],
+    'no TU debt, over the cap' => [null, '250000', 100000, '100000'],
+    'no debt at all' => [null, null, 100000, null],
+    'no cap' => ['432000', null, 0, '432000'],
+]);
+
+test('a person whose debt came from a mailer gets that debt as the loan amount, and no amount is over the cap', function (bool $sortedRead): void {
+    config([
+        'prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true,
+        'prospect-list-builder.net_new_first' => false, 'prospect-list-builder.sorted_read' => $sortedRead,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'fixture-user', 'password' => 'fixture-pass'],
+    ]);
+    $prospects = prospectsReadTwoAtATime($this->connection);
+    ownTuRows($this->connection);
+    $this->connection->table('TblProspects')->where('PK', 103)->update(['Current_Debt' => 23456, 'Current_Debt_Source' => 'TblMailers', 'Current_Debt_Source_PK' => 5]);
+    $this->connection->table('TblTUData')->where('PK', 1105)->update(['derivedFields1_unsecdebtbalance' => 250000]);
+
+    $made = runScreenedListJob($prospects, ['last_name', 'personal_loan_amount'], 4, ['5550010200', '5550010400'], 'loan-amounts', '2026-12-10');
+
+    expect($made['csv'])->toBe('"last_name","personal_loan_amount"'."\r\n"
+        .'"P101","16000"'."\r\n".'"P103","24000"'."\r\n".'"P105","100000"'."\r\n".'"P106","16000"'."\r\n");
+})->with(['sorted read' => [true], 'page by page' => [false]]);
 
 test('a failed part upload discards only files belonging to that export', function (bool $historyFails): void {
     $key = ProspectListRuns::key('lendingtower', 'actor', 'failed-export');
@@ -653,11 +686,11 @@ test('campaign exports match the vendor layout and keep one campaign ID per down
         expect($firstId)->toMatch('/\A[0-9]+\z/')
             ->and($secondId)->toMatch('/\A[0-9]+\z/')->not->toBe($firstId)
             ->and(ProspectListExportFiles::reserve($key, 1, $assignedMailerId))->toBe($firstId)
-            // Each person's TU debt rounded up to the next $1,000; Morgan's debt comes from a mailer, so it has no TU amount.
+            // Each person's TU debt rounded up to the next $1,000; Morgan's debt comes from a mailer, so the amount is that debt.
             ->and($parts[ProspectListRuns::artifact($key, 1)])->toBe([
                 $headers,
                 [$firstId, 'Taylor', 'Example', 'US', 'CA', '(202) 555-0101', $assignedMailerId ?? '000042', 'Direct Mail', '17000'],
-                [$firstId, 'Morgan', 'Example', 'US', 'CA', '(202) 555-0107', $assignedMailerId ?? 'Linked702', 'Direct Mail', ''],
+                [$firstId, 'Morgan', 'Example', 'US', 'CA', '(202) 555-0107', $assignedMailerId ?? 'Linked702', 'Direct Mail', '20000'],
             ])
             ->and($parts[ProspectListRuns::artifact($key, 2)])->toBe([
                 $headers,
@@ -1341,7 +1374,7 @@ test('net new people from the newest TU file go first, dropped rows are replaced
             ->and($raw)->toBe('"campaign_id","first_name","last_name","country_code","state_code","mobile_number","external_system_id","source","personal_loan_amount"'."\r\n"
                 .$line('Ava', 'North', '(202) 555-0101', 101, '16000')
                 .$line('Dee', 'South', '(202) 555-0104', 104, '16000')
-                .$line('Gus', 'Mail', '(202) 555-0106', 106, '')
+                .$line('Gus', 'Mail', '(202) 555-0106', 106, '20000')
                 .$line('Hal', 'Late', '(202) 555-0107', 107, '16000'))
             ->and($screened)->toBe([['2025550101', '2025550104'], ['2025550103'], ['2025550105', '2025550106'], ['2025550107']])
             ->and($run['count'])->toBe(4)
@@ -1433,7 +1466,7 @@ test('the page default columns make a file ready to send: all quoted, an Externa
         $summary = $store->get($key)['export_summary'];
         expect($raw)->toBe('"campaign_id","first_name","last_name","country_code","state_code","mobile_number","external_system_id","source","personal_loan_amount"'."\r\n"
                 .'"'.$campaignId.'","Taylor","Example","US","CA","(202) 555-0101","000042","mailers","17000"'."\r\n"
-                .'"'.$campaignId.'","Morgan","Example","US","CA","(202) 555-0107","Linked702","mailers",""'."\r\n")
+                .'"'.$campaignId.'","Morgan","Example","US","CA","(202) 555-0107","Linked702","mailers","20000"'."\r\n")
             ->and($summary['no_mailer_id'])->toBe(1)
             ->and($summary['invalid_mobile'])->toBe(1)
             ->and($summary['missing_mailer_id'])->toBe(0)

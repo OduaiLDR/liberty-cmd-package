@@ -23,6 +23,9 @@ return [
     // Look up mailer IDs only for the people who pass screening (about a quarter of the read, for about 0.2% more vendor
     // credits). Off: a person without one is left out before screening (Monther, Dec 4, 2026).
     'mailer_id_after_screening' => (bool) env('PROSPECT_LIST_BUILDER_MAILER_ID_AFTER_SCREENING', false),
+    // A file's personal loan amount is at most this many dollars (Sam, Dec 17, 2026: "we cap the personal loan amount
+    // to $100k from now on"). 0 = no cap.
+    'max_loan_amount' => (int) env('PROSPECT_LIST_BUILDER_MAX_LOAN_AMOUNT', 100000),
     'allow_exclusion_overrides' => (bool) env('PROSPECT_LIST_BUILDER_ALLOW_EXCLUSION_OVERRIDES', false),
     // Counts and exports are kept in their own cache table, so clearing the app cache on a deploy keeps them.
     'run_store' => env('PROSPECT_LIST_BUILDER_RUN_STORE', 'prospect-lists'),

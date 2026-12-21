@@ -122,8 +122,19 @@ final class ProspectListFields
         }
         if ($field === 'personal_loan_amount') {
             $debt = is_numeric($value) ? BigDecimal::of((string) $value) : null;
+            if (! $debt?->isPositive()) {
+                // Not from TU: the person's debt as the Debt filter reads it (Sam, Dec 17, 2026: "plenty on this file
+                // with no personal loan amount").
+                $fallback = $row->loan_fallback ?? null;
+                $debt = is_numeric($fallback) ? BigDecimal::of((string) $fallback) : null;
+            }
+            if (! $debt?->isPositive()) {
+                return null;
+            }
+            $amount = $debt->dividedBy(1000, 0, RoundingMode::Ceiling)->multipliedBy(1000);
+            $cap = (int) config('prospect-list-builder.max_loan_amount', 100000);
 
-            return $debt?->isPositive() ? (string) $debt->dividedBy(1000, 0, RoundingMode::Ceiling)->multipliedBy(1000) : null;
+            return (string) ($cap > 0 && $amount->isGreaterThan($cap) ? BigDecimal::of($cap) : $amount);
         }
         if (in_array($field, ['first_name', 'last_name'], true) && trim((string) $value) === '') {
             $names = preg_split('/\s+/', trim((string) $row->name_fallback), 2);

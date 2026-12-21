@@ -995,6 +995,8 @@ SQL;
         foreach ($columns as $column) {
             if ($column === 'personal_loan_amount') {
                 $tuLink = true;
+                // For a person whose debt is not from TU (a mailer), or whose TU row has none.
+                $fields[] = 'p.Current_Debt as loan_fallback';
                 continue;
             }
             $source = $definitions[$column][1];
