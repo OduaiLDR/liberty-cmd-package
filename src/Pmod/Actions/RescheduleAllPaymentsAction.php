@@ -142,7 +142,7 @@ final class RescheduleAllPaymentsAction implements PmodActionHandler
 
         $noteLines = [
             'Reschedule All Future Payments Request:',
-            'Request Status: Successful',
+            'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'),
             'Name: ' . ($workItem->normalizedPayload['name'] ?? 'Test Client'),
             'Customer Id: ' . $workItem->contactId,
             'Action: Reschedule Payment',

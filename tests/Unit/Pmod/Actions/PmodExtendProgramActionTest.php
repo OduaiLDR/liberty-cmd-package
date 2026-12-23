@@ -166,5 +166,6 @@ final class PmodExtendProgramActionTest extends TestCase
         self::assertSame(1, $result->metadata['drafts_created']);
         self::assertCount(1, $result->metadata['errors']);
         self::assertSame('CRM transient failure', $result->metadata['errors'][0]['reason']);
+        self::assertStringContainsString('Request Status: Partial', $gateway->notes[0]['content']);
     }
 }

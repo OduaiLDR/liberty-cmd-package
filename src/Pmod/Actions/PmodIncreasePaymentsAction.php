@@ -87,7 +87,7 @@ final class PmodIncreasePaymentsAction implements PmodActionHandler
 
         $this->gateway->createContactNote($workItem, implode("\n", [
             'PMOD Increase Payments Request:',
-            'Request Status: Successful',
+            'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'),
             'Customer Id: ' . $workItem->contactId,
             'New Payment Amount: $' . number_format((float) $newAmount, 2),
             'Drafts Updated: ' . count($updates),

@@ -72,7 +72,7 @@ final class PmodExtendProgramAction implements PmodActionHandler
             }
         }
 
-        $this->gateway->createContactNote($workItem, 'PMOD Extend Program Request:' . "\n" . 'Request Status: Successful');
+        $this->gateway->createContactNote($workItem, 'PMOD Extend Program Request:' . "\n" . 'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'));
 
         return new PmodResult(
             status: $errors === [] ? 'updated' : 'partial_update',
