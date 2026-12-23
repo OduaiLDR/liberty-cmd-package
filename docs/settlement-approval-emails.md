@@ -2,20 +2,30 @@
 
 `settlement-approval:process` is a separate package command for CMD Runner. It replaces only the
 email-driven `ProcessSettlementApproval` Selenium routine from `CMD LDR (3).xlsm` and
-`CMD PLAW (2).xlsm`. It does not call or change the portal approval API, its date-based Path A/Path B
-rules, or the separate outbound `ProcessSettlementAuthorization` routine.
+`CMD PLAW (2).xlsm`. It uses the same date rule as the portal approval API but doesn't call or change that
+API, or the separate outbound `ProcessSettlementAuthorization` routine.
 
-## Preserved business flow
+## Business flow
 
 - Read `automation@libertydebtrelief.com` Inbox and select subjects starting with
   `Settlement Approval Data:`. LDR handles `no-reply@libertydebtrelief.com` and
   `no-reply@paramountlaw.com`; the PLAW route handles `no-reply@progresslaw.com`.
-- Parse customer ID, settlement ID, creditor name and last four account digits.
-- Require current offer status `1194`. Payment types `15`, `16`, `132` become **Accepted**;
-  every other valid payment type becomes **Client complete/ P-Creditor**.
+- Parse customer ID, settlement ID, creditor name and the last four of the account. The last four may
+  contain letters. The creditor name may be empty.
+- Require the offer to be waiting for the client: status `2075` (LDR, "QC complete/ P-Client auth") or
+  `2266` (Progress Law, "QC Complete/P-Client Auth"). The VBA's `1194` doesn't exist in either account
+  (checked 2026-12-23).
+- Compare the day the email arrived (Pacific) with the offer's Valid Until and Start Date. After either
+  one, the offer becomes **Accepted out of timestamp** and the team finishes it. An offer with a missing
+  date is skipped.
+- Otherwise payment types `15`, `16`, `132` become **Accepted**; every other valid payment type becomes
+  **Client complete/ P-Creditor**. Forth's API doesn't return the payment type, so it is read from
+  Snowflake (`SETTLEMENT_OFFERS.JSON`, `pay_type`).
+- Do this only for companies listed in `SETTLEMENT_APPROVAL_EMAIL_APPROVE`. Approvals for any other
+  company are skipped, and the team is emailed to finish them by hand.
 - Update the status, verify it by reading the offer back, and add the same authorization-note text.
-- Send **Client Approved Settlement**, or **Client Approved Settlement - Skipped** for an
-  ineligible offer, from `admin@libertydebtrelief.com`. The body is the original email text,
+- Send **Client Approved Settlement**, **Client Approved Settlement - Out of Timestamp** for a late
+  approval, or **Client Approved Settlement - Skipped** for an ineligible offer, from `admin@libertydebtrelief.com`. The body is the original email text,
   HTML-escaped for display. Recipients come from `TblReports` under **Settlement Approval** or
   **Client Approved Settlement**, using the shared recipient convention without environment extras.
 - Mark completed/skipped messages read and move them to the mailbox's top-level **Archive**.
@@ -30,13 +40,14 @@ Execution errors (including timeouts, API/database failures and processing confi
 and uncertain processing outcomes requiring manual review still fail the run. Conflicting approval
 identities discovered during processing remain errors.
 Unrelated messages are untouched; the broader VBA reader's cleanup of unrelated mail is not migrated.
-No date-based acceptance rule is introduced. The VBA's unreachable Offer Expired notification is not reproduced.
+The VBA's unreachable Offer Expired notification is not reproduced.
 
 ## Safe defaults and preview
 
-The default is preview. It can read mailbox messages, Forth offers and existing `TblAPIKeys`, but
+The default is preview. It can read mailbox messages, Forth offers, Snowflake and existing `TblAPIKeys`, but
 does not write processing rows, update CRM, send email, mark messages read or move them.
-Preview evaluates the offer and reports an intended status label. It does not validate the status
+Preview evaluates the offer and reports an intended status label, even for a company where automatic
+approval is off. It does not validate the status
 catalog, note settings, notification recipients, ledger migration or delivery permissions.
 An exit code of zero alone is not cutover evidence: inspect each outcome, including missing offers.
 
@@ -63,7 +74,7 @@ Last 4 Account Number: 0012
 Example `offer.json`:
 
 ```json
-{"id":"456","contact_id":"123","offer_status":"1194","json":{"pay_type":"15"}}
+{"id":"456","contact_id":"123","offer_status":"2075","offer_valid_date":"2099-12-31","json":{"start_date":"12/31/2099","pay_type":"15"}}
 ```
 
 Saved-file input is rejected in live mode. `--company=all` covers both email routes; `--limit`
@@ -79,7 +90,7 @@ Every invocation prints a fresh run ID and a final summary, including failed run
 preview now explains the rule, for example:
 
 ```text
-LDR settlement 456: would_skip (current_status=2075 required_status=1194 reason=status_not_1194)
+LDR settlement 456: would_skip (current_status=2088 required_status=2075 reason=status_not_2075)
 ```
 
 Add Laravel's standard `-v` option for individual steps in the terminal:
@@ -142,6 +153,8 @@ ledger or mailbox mutations.
    Jace and Adrian at libertydebtrelief.com; this change does not insert recipient rows or hardcode
    those recipients into the worker. Preview and approve any connected configuration writes separately.
 7. Keep `SETTLEMENT_APPROVAL_EMAIL_LIVE_ENABLED=false` until controlled validation/cutover.
+   Then set `SETTLEMENT_APPROVAL_EMAIL_APPROVE` to `ldr` or `ldr,plaw` once the approval rule is agreed and
+   one test offer has been checked in Forth. Empty or missing means no company.
    Both that switch and `--live` are required for writes. `--live --dry-run` is rejected.
 
 The ledger migration is published separately and is not automatically run or loaded with PMOD migrations.

@@ -70,7 +70,9 @@ class ProcessSettlementApprovalEmails extends Command
             if ($live && ($file !== '' || $this->option('offer-file'))) throw new RuntimeException('Saved files can only be used in preview mode.');
             if ($this->option('offer-file') && $file === '') throw new RuntimeException('--offer-file requires --file.');
             $this->info($live ? 'LIVE: CRM, notification and mailbox writes are enabled.' : 'PREVIEW: no database, CRM, outgoing email or mailbox changes.');
+            $this->line('Automatic approval is on for: ' . (implode(', ', $this->approveFor()) ?: 'no company') . ' (SETTLEMENT_APPROVAL_EMAIL_APPROVE)');
             $log->event('run_configured', [
+                'approve_for' => $this->approveFor(),
                 'company_filter' => $company, 'limit' => $limit,
                 'source' => $file === '' ? 'inbox' : 'file',
                 'message_filter' => (bool) $this->option('message-id'),
@@ -160,7 +162,7 @@ class ProcessSettlementApprovalEmails extends Command
                         $log->event('message_parse_started');
                         $body = $this->body($full);
                         try {
-                            $email = ApprovalEmail::parse($body, $this->sender($full), (string) ($full['subject'] ?? ''), (string) ($full['internetMessageId'] ?? $id));
+                            $email = ApprovalEmail::parse($body, $this->sender($full), (string) ($full['subject'] ?? ''), (string) ($full['internetMessageId'] ?? $id), (string) ($full['receivedDateTime'] ?? ''));
                         } catch (ApprovalEmailRejected $e) {
                             $this->reject($e, $log, $counts, true);
                             continue;
@@ -260,11 +262,24 @@ class ProcessSettlementApprovalEmails extends Command
             $data = $this->sql()->querySqlServer('SELECT API_Key FROM TblAPIKeys WHERE Category = ?', [$brand]);
             if (!($data['success'] ?? false) || count($data['data'] ?? []) !== 1) throw new RuntimeException('A unique Forth API key is required for ' . $brand . '.');
             return (string) $data['data'][0]['API_Key'];
-        }, $settings);
+        }, $settings, function (string $brand, string $settlementId): ?int {
+            $rows = $this->snowflake($brand)->queryReadOnly('SELECT JSON FROM SETTLEMENT_OFFERS WHERE ID = ' . (int) $settlementId)['data'] ?? [];
+            $type = json_decode((string) ($rows[0]['JSON'] ?? ''), true)['pay_type'] ?? null;
+            return is_numeric($type) ? (int) $type : null;
+        });
         return $live
-            ? new ApprovalProcessor($crm, new DatabaseApprovalLedger(DB::connection()), new ReportApprovalNotifier($this->sql(), new EmailSenderService()))
+            ? new ApprovalProcessor($crm, new DatabaseApprovalLedger(DB::connection()), new ReportApprovalNotifier($this->sql(), new EmailSenderService()), $this->approveFor())
             : new ApprovalProcessor($crm);
     }
+
+    /** @return list<string> Companies in SETTLEMENT_APPROVAL_EMAIL_APPROVE, e.g. "ldr" or "ldr,plaw". Empty means none. */
+    private function approveFor(): array
+    {
+        $wanted = array_map(static fn (string $c): string => strtoupper(trim($c)), explode(',', (string) env('SETTLEMENT_APPROVAL_EMAIL_APPROVE', '')));
+        return array_values(array_intersect(['LDR', 'PLAW'], $wanted));
+    }
+
+    protected function snowflake(string $brand): DBConnector { return DBConnector::fromEnvironment(strtolower($brand)); }
 
     protected function sql(): DBConnector
     {
@@ -320,7 +335,7 @@ class ProcessSettlementApprovalEmails extends Command
     {
         $details = isset($result['target']) ? ' -> ' . $result['target'] : '';
         if ($result['outcome'] === 'would_skip') {
-            $details .= ' (current_status=' . $result['current_status'] . ' required_status=1194 reason=status_not_1194)';
+            $details .= ' (current_status=' . $result['current_status'] . ' required_status=' . $result['required_status'] . ' reason=' . $result['reason'] . ')';
         } elseif ($result['outcome'] === 'retry_offer_missing') {
             $details .= ' (offer not found; left for a later run)';
         } elseif ($result['outcome'] === 'busy') {

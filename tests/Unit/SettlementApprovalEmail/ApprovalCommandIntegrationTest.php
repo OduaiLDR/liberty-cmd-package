@@ -146,20 +146,20 @@ final class ApprovalCommandIntegrationTest extends TestCase
     public function test_preview_skips_nested_ineligible_status_without_reading_payment_details(): void
     {
         $transport = new ApprovalIntegrationTransport('LDR', 15);
-        $transport->status = '2075';
+        $transport->status = '2088';
         $transport->omitPaymentType = true;
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'LDR', live: false);
 
         self::assertSame(0, $exit, $output);
         self::assertStringContainsString('would_skip', $output);
-        self::assertStringContainsString('current_status=2075 required_status=1194 reason=status_not_1194', $output);
+        self::assertStringContainsString('current_status=2088 required_status=2075 reason=status_not_2075', $output);
         self::assertSame([], $transport->effects);
         self::assertSame(0, $this->database->getConnection()->table(DatabaseApprovalLedger::TABLE)->count());
         $decision = $this->logger->last('approval_decision')['context'];
-        self::assertSame(2075, $decision['current_status']);
-        self::assertSame(1194, $decision['required_status']);
-        self::assertSame('status_not_1194', $decision['reason']);
+        self::assertSame(2088, $decision['current_status']);
+        self::assertSame(2075, $decision['required_status']);
+        self::assertSame('status_not_2075', $decision['reason']);
         self::assertSame(1, $this->logger->last('run_finished')['context']['counts']['would_skip']);
     }
 
@@ -325,7 +325,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
         [$exit, $output] = $this->dispatch($command, 'LDR');
         self::assertSame(1, $exit, $output);
         self::assertSame([], $transport->effects);
-        self::assertSame('1194', $transport->status);
+        self::assertSame('2075', $transport->status);
         self::assertFalse($transport->archived);
         self::assertSame('ready', $this->database->getConnection()->table(DatabaseApprovalLedger::TABLE)->value('stage'));
     }
@@ -371,7 +371,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
         $crm = new ForthApprovalGateway($http, fn ($company) => 'fake-forth-' . $company, [
             'LDR' => ['type' => 1, 'public' => false], 'PLAW' => ['type' => 1, 'public' => false],
         ]);
-        $flow = new ApprovalProcessor($crm, new DatabaseApprovalLedger($this->database->getConnection()), new ReportApprovalNotifier($sql, $sender));
+        $flow = new ApprovalProcessor($crm, new DatabaseApprovalLedger($this->database->getConnection()), new ReportApprovalNotifier($sql, $sender), ['LDR', 'PLAW']);
         $command = new class($mailbox, $flow) extends ProcessSettlementApprovalEmails {
             public function __construct(private GraphMailboxClient $testMailbox, private ApprovalProcessor $testFlow) { parent::__construct(); }
             protected function mailbox(): GraphMailboxClient { return $this->testMailbox; }
@@ -395,7 +395,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 /** A fully closed HTTP boundary. Unknown hosts, methods and paths always fail the test. */
 final class ApprovalIntegrationTransport
 {
-    public string $status = '1194';
+    public string $status;
     public string $messageId = 'original-message';
     public bool $archived = false;
     public bool $failArchiveOnce = false;
@@ -412,7 +412,10 @@ final class ApprovalIntegrationTransport
     public array $forthKeys = [];
     public string $sendPath = '';
 
-    public function __construct(private string $company, private int $paymentType) {}
+    public function __construct(private string $company, private int $paymentType)
+    {
+        $this->status = $company === 'LDR' ? '2075' : '2266';
+    }
 
     public function respond(RequestInterface $request): Response
     {
@@ -430,13 +433,15 @@ final class ApprovalIntegrationTransport
                 return $this->json(['response' => [
                     'id' => '456', 'contact_id' => '123',
                     'offer_status' => ['object' => 'settlement_offer_status', 'status_id' => $this->status, 'label' => 'Fixture status'],
-                    'json' => $this->omitPaymentType ? [] : ['pay_type' => $this->paymentType],
+                    'offer_valid_date' => '2099-12-31',
+                    'json' => ['start_date' => '12/31/2099'] + ($this->omitPaymentType ? [] : ['pay_type' => $this->paymentType]),
                 ]]);
             }
             if ($method === 'GET' && $path === '/v1/settlement_offer_status') {
                 return $this->json(['response' => [
                     'system_statuses' => [['id' => $this->company === 'LDR' ? '7' : '17', 'status_name' => 'Accepted']],
-                    'custom_statuses' => [['id' => $this->company === 'LDR' ? '99' : '199', 'status_name' => 'Client complete/ P-Creditor']],
+                    'custom_statuses' => [['id' => $this->company === 'LDR' ? '99' : '199', 'status_name' => 'Client complete/ P-Creditor'],
+                        ['id' => $this->company === 'LDR' ? '2590' : '2591', 'status_name' => 'Accepted out of timestamp']],
                     'status_event_mappings' => null, 'workflow' => null,
                 ]]);
             }

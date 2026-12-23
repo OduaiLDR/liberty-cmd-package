@@ -178,7 +178,7 @@ class GraphMailboxClient
     {
         $data = $this->request('GET', "/users/{$this->encode($mailbox)}/messages/{$this->encode($messageId)}", [
             'headers' => ['Prefer' => 'IdType="ImmutableId", outlook.body-content-type="text"'],
-            'query' => ['$select' => 'id,internetMessageId,subject,sender,from,body'],
+            'query' => ['$select' => 'id,internetMessageId,subject,sender,from,receivedDateTime,body'],
         ]);
         if (!isset($data['body']['content']) || !is_string($data['body']['content'])) {
             throw new RuntimeException('Approval email body is missing.');

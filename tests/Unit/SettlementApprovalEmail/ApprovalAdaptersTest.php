@@ -35,7 +35,7 @@ final class ApprovalAdaptersTest extends TestCase
     {
         $history = []; $keyBrands = [];
         $client = $this->client([
-            $this->json(['response' => ['id' => '456', 'contact_id' => '123', 'offer_status' => 1194, 'json' => ['pay_type' => 15]]]),
+            $this->json(['response' => ['id' => '456', 'contact_id' => '123', 'offer_status' => 2075, 'json' => ['pay_type' => 15]]]),
             $this->json(['response' => [['id' => '7', 'title' => 'Accepted'], ['id' => '99', 'title' => 'Client complete/ P-Creditor']]]),
             $this->json(['response' => ['id' => '456'], 'status' => ['code' => 200]]),
             $this->json(['response' => ['id' => '888'], 'status' => ['code' => 200]]),

@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace Cmd\Reports\SettlementApprovalEmail;
 
+use Cmd\Reports\Pmod\Support\SettlementApprovalRules;
+use DateTimeImmutable;
+use DateTimeZone;
 use RuntimeException;
+use Throwable;
 
 final class ApprovalProcessor
 {
@@ -12,9 +16,11 @@ final class ApprovalProcessor
         private ApprovalGateway $crm,
         private ?ApprovalLedger $ledger = null,
         private ?ApprovalNotifier $mail = null,
+        /** @var list<string> Companies whose approvals may change the offer. The rest are skipped, and the team is emailed. */
+        private array $approveFor = [],
     ) {}
 
-    /** Read-only: no ledger, notification, note, status or mailbox writes. */
+    /** Read-only, and shows the rule's answer even where automatic approval is off. */
     public function preview(ApprovalEmail $email, ?ApprovalRunLog $log = null): array
     {
         $log?->event('offer_read_started');
@@ -23,17 +29,34 @@ final class ApprovalProcessor
             $log?->event('offer_missing', ['reason' => 'retry_later'], 'warning');
             return ['outcome' => 'retry_offer_missing'];
         }
+        $decision = $this->decide($offer, $email, $log);
+        $log?->event('approval_decision', ['outcome' => isset($decision['target']) ? 'would_approve' : 'would_skip'] + $decision);
+        return isset($decision['target'])
+            ? ['outcome' => 'would_approve', 'target' => $decision['target']]
+            : ['outcome' => 'would_skip'] + $decision;
+    }
+
+    /** What to do with the offer: a 'target' status label, or the 'reason' it has to be skipped. */
+    private function decide(array $offer, ApprovalEmail $email, ?ApprovalRunLog $log): array
+    {
         $status = $this->offerStatus($offer, $email);
-        $log?->event('offer_checked', ['current_status' => $status, 'required_status' => 1194]);
-        if ($status !== 1194) {
-            $log?->event('approval_decision', ['outcome' => 'would_skip', 'reason' => 'status_not_1194', 'current_status' => $status, 'required_status' => 1194]);
-            return ['outcome' => 'would_skip', 'current_status' => $status];
-        }
+        $required = ApprovalEmail::AWAITING_CLIENT_STATUS[$email->company];
+        $context = ['current_status' => $status, 'required_status' => $required];
+        $log?->event('offer_checked', $context);
+        if ($status !== $required) return $context + ['reason' => 'status_not_' . $required];
+
+        // Same date rule as the portal's API (SettlementApprovalAction): a late approval is never accepted as normal.
+        $path = SettlementApprovalRules::path(
+            $this->approvalDate($email),
+            $this->ymd($offer['offer_valid_date'] ?? null),
+            $this->ymd($offer['start_date'] ?? $this->details($offer)['start_date'] ?? null),
+        );
+        if ($path === null) return $context + ['reason' => 'missing_dates'];
+        if ($path === 'B') return $context + ['target' => ApprovalEmail::LATE_LABEL];
+
         $log?->event('payment_type_read_started');
-        $paymentType = $this->paymentType($offer);
-        $target = ApprovalEmail::targetLabel($paymentType);
-        $log?->event('approval_decision', ['outcome' => 'would_approve', 'current_status' => $status, 'payment_type' => $paymentType, 'target' => $target]);
-        return ['outcome' => 'would_approve', 'target' => $target];
+        $paymentType = $this->paymentType($offer, $email);
+        return $context + ['payment_type' => $paymentType, 'target' => ApprovalEmail::targetLabel($paymentType)];
     }
 
     public function process(ApprovalEmail $email, string $body, ?ApprovalRunLog $log = null): string
@@ -68,9 +91,14 @@ final class ApprovalProcessor
                     $log?->event('offer_missing', ['reason' => 'retry_later'], 'warning');
                     return 'retry_offer_missing';
                 }
-                $status = $this->offerStatus($offer, $email);
-                $log?->event('offer_checked', ['current_status' => $status, 'required_status' => 1194]);
+                $decision = [];
+                if ($stage === 'ready') {
+                    $decision = in_array($email->company, $this->approveFor, true)
+                        ? $this->decide($offer, $email, $log)
+                        : ['current_status' => $this->offerStatus($offer, $email), 'reason' => 'automatic_approval_off'];
+                }
                 if ($stage === 'status_attempting') {
+                    $status = $this->offerStatus($offer, $email);
                     // A PUT may have succeeded before a timeout/process crash. Only reconcile it.
                     if ((string) $status !== (string) $state['target_status']) {
                         $this->ledger->save($email, ['stage' => 'needs_review', 'error_code' => 'uncertain_status_update']);
@@ -80,19 +108,18 @@ final class ApprovalProcessor
                     $this->ledger->save($email, ['stage' => 'status_updated']);
                     $stage = 'status_updated';
                     $log?->event('status_reconciled', ['current_status' => $status]);
-                } elseif ($status !== 1194) {
-                    $log?->event('approval_decision', ['outcome' => 'skipped', 'reason' => 'status_not_1194', 'current_status' => $status, 'required_status' => 1194]);
+                } elseif (!isset($decision['target'])) {
+                    $log?->event('approval_decision', ['outcome' => 'skipped'] + $decision);
                     $this->ledger->save($email, ['stage' => 'notification_ready', 'result' => 'skipped']);
                     $stage = 'notification_ready';
                     $state['result'] = 'skipped';
                 } else {
-                    $log?->event('payment_type_read_started');
-                    $paymentType = $this->paymentType($offer);
-                    $targetLabel = ApprovalEmail::targetLabel($paymentType);
-                    $log?->event('status_catalog_read_started', ['payment_type' => $paymentType, 'target' => $targetLabel]);
-                    $target = $this->crm->statusId($email, $targetLabel);
-                    $log?->event('approval_decision', ['current_status' => $status, 'payment_type' => $paymentType, 'target' => $targetLabel, 'target_status' => $target]);
+                    $log?->event('status_catalog_read_started', ['target' => $decision['target']]);
+                    $target = $this->crm->statusId($email, $decision['target']);
+                    $log?->event('approval_decision', $decision + ['target_status' => $target]);
                     $log?->event('live_configuration_check_started');
+                    // The email subject needs this one too, so a renamed status has to fail before any write.
+                    $this->crm->statusId($email, ApprovalEmail::LATE_LABEL);
                     $this->crm->assertReady($email);
                     $this->mail->assertReady();
                     $this->ledger->save($email, ['stage' => 'status_attempting', 'target_status' => $target, 'result' => 'completed']);
@@ -131,10 +158,15 @@ final class ApprovalProcessor
             if ($stage === 'notification_ready') {
                 $log?->event('notification_configuration_check_started');
                 $this->mail->assertReady();
-                $this->ledger->save($email, ['stage' => 'mail_attempting']);
                 $result = $state['result'] ?? 'completed';
+                $suffix = match (true) {
+                    $result === 'skipped' => ' - Skipped',
+                    (string) ($state['target_status'] ?? '') === $this->crm->statusId($email, ApprovalEmail::LATE_LABEL) => ' - Out of Timestamp',
+                    default => '',
+                };
+                $this->ledger->save($email, ['stage' => 'mail_attempting']);
                 $log?->event('notification_send_started', ['outcome' => $result]);
-                $this->mail->send('Client Approved Settlement' . ($result === 'skipped' ? ' - Skipped' : ''), $body);
+                $this->mail->send('Client Approved Settlement' . $suffix, $body);
                 $log?->event('notification_accepted', ['outcome' => $result]);
                 $this->ledger->save($email, ['stage' => $result, 'error_code' => null]);
                 return $result;
@@ -171,11 +203,34 @@ final class ApprovalProcessor
         return (int) $status;
     }
 
-    private function paymentType(array $offer): int
+    private function details(array $offer): array
     {
         $data = $offer['json'] ?? $offer['JSON'] ?? [];
         if (is_string($data)) $data = json_decode($data, true, 512, JSON_THROW_ON_ERROR);
-        $type = is_array($data) ? ($data['pay_type'] ?? null) : null;
+        return is_array($data) ? $data : [];
+    }
+
+    private function approvalDate(ApprovalEmail $email): string
+    {
+        return (new DateTimeImmutable($email->receivedAt ?: 'now'))
+            ->setTimezone(new DateTimeZone('America/Los_Angeles'))->format('Y-m-d');
+    }
+
+    private function ymd(mixed $value): ?string
+    {
+        if (!is_string($value) || trim($value) === '') return null;
+        try {
+            $date = new DateTimeImmutable(trim($value));
+        } catch (Throwable) {
+            return null;
+        }
+        // Forth can send 0000-00-00 for an empty date.
+        return (int) $date->format('Y') < 2000 ? null : $date->format('Y-m-d');
+    }
+
+    private function paymentType(array $offer, ApprovalEmail $email): int
+    {
+        $type = $this->details($offer)['pay_type'] ?? $this->crm->paymentType($email);
         if ((!is_int($type) && !is_string($type)) || !ctype_digit((string) $type) || (int) $type < 1) {
             throw new RuntimeException('Offer payment type is missing or invalid.');
         }

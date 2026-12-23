@@ -13,12 +13,25 @@ final class ForthApprovalGateway implements ApprovalGateway
     private array $keys = [];
     private array $catalogs = [];
 
-    /** $apiKey reads existing TblAPIKeys, without minting/rotating credentials. */
-    public function __construct(private Client $http, private Closure $apiKey, private array $noteSettings) {}
+    /**
+     * $apiKey reads existing TblAPIKeys, without minting/rotating credentials.
+     * $paymentType reads the offer's pay_type from Snowflake: the API's offer response doesn't include it.
+     */
+    public function __construct(
+        private Client $http,
+        private Closure $apiKey,
+        private array $noteSettings,
+        private ?Closure $paymentType = null,
+    ) {}
 
     public function offer(ApprovalEmail $email): ?array
     {
         return $this->request($email, 'GET', '/settlement_offers/' . $email->settlementId, allowMissing: true);
+    }
+
+    public function paymentType(ApprovalEmail $email): ?int
+    {
+        return $this->paymentType === null ? null : ($this->paymentType)($email->company, $email->settlementId);
     }
 
     public function statusId(ApprovalEmail $email, string $label): string

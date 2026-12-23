@@ -46,6 +46,14 @@ final class ApprovalEmailTest extends TestCase
         }
     }
 
+    public function test_letters_in_the_account_ending_or_a_missing_creditor_do_not_block_an_approval(): void
+    {
+        $body = str_replace(['Example: Bank', '0012'], ['', 'AB12'], self::body());
+        $email = ApprovalEmail::parse($body, 'no-reply@libertydebtrelief.com', 'Settlement Approval Data: 456', 'mail-1', '2026-12-22T15:31:08Z');
+        self::assertSame(['AB12', '', '2026-12-22T15:31:08Z'], [$email->lastFour, $email->creditor, $email->receivedAt]);
+        self::assertStringStartsWith('#AB12 - CLIENT AUTHORIZATION OBTAINED', $email->note());
+    }
+
     public function test_rejection_identifies_missing_and_invalid_fields_without_their_values(): void
     {
         try {

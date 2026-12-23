@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Cmd\Reports\SettlementApprovalEmail;
 
-/** The legacy email contract; intentionally independent of the portal's date-based API. */
+/** The approval email the portal and apps send when a client approves a settlement. */
 final readonly class ApprovalEmail
 {
     public const SUBJECT_PREFIX = 'Settlement Approval Data:';
+    /** Forth's "QC complete / P-Client auth" status in each account: the offer is waiting for the client. */
+    public const AWAITING_CLIENT_STATUS = ['LDR' => 2075, 'PLAW' => 2266];
+    public const LATE_LABEL = 'Accepted out of timestamp';
 
     public function __construct(
         public string $company,
@@ -16,6 +19,7 @@ final readonly class ApprovalEmail
         public string $creditor,
         public string $lastFour,
         public string $messageId = '',
+        public string $receivedAt = '',
     ) {}
 
     public static function company(string $sender, string $subject): ?string
@@ -28,7 +32,7 @@ final readonly class ApprovalEmail
         };
     }
 
-    public static function parse(string $body, string $sender, string $subject, string $messageId = ''): self
+    public static function parse(string $body, string $sender, string $subject, string $messageId = '', string $receivedAt = ''): self
     {
         $company = self::company($sender, $subject);
         if ($company === null) throw new ApprovalEmailRejected('unrecognized_email');
@@ -51,12 +55,13 @@ final readonly class ApprovalEmail
         $lastFour = $fields[$labels[3]] ?? '';
         $issues = [];
         foreach (['customer_id' => [$contact, '/^[1-9][0-9]*$/D'], 'settlement_id' => [$settlement, '/^[1-9][0-9]*$/D'],
-            'creditor' => [$creditor, null], 'last_four' => [$lastFour, '/^[0-9]{4}$/D']] as $name => [$value, $pattern]) {
+            // Some creditors' account numbers end in letters. The creditor name is only shown to the team.
+            'last_four' => [$lastFour, '/^[0-9A-Za-z]{4}$/D']] as $name => [$value, $pattern]) {
             if ($value === '') $issues[$name] = 'missing';
-            elseif ($pattern !== null && !preg_match($pattern, $value)) $issues[$name] = 'invalid';
+            elseif (!preg_match($pattern, $value)) $issues[$name] = 'invalid';
         }
         if ($issues !== []) throw new ApprovalEmailRejected('invalid_fields', $issues);
-        return new self($company, $contact, $settlement, $creditor, $lastFour, $messageId);
+        return new self($company, $contact, $settlement, $creditor, $lastFour, $messageId, $receivedAt);
     }
 
     public function key(): string

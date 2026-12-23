@@ -14,7 +14,7 @@ final class ApprovalEmailRejected extends InvalidArgumentException
         parent::__construct(match ($reason) {
             'unrecognized_email' => 'Not a recognized settlement approval email.',
             'conflicting_fields' => 'Conflicting settlement approval fields.',
-            'invalid_fields' => 'Approval email requires numeric customer/settlement IDs, creditor and four account digits.',
+            'invalid_fields' => 'Approval email requires numeric customer/settlement IDs and the last four of the account.',
             default => throw new InvalidArgumentException('Unknown approval rejection reason.'),
         });
     }

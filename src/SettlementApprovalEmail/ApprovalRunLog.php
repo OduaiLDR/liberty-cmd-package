@@ -43,7 +43,7 @@ final class ApprovalRunLog
         'Microsoft Graph is not configured: set GRAPH_TENANT_ID, GRAPH_CLIENT_ID and GRAPH_CLIENT_SECRET in .env.',
         'Not a recognized settlement approval email.',
         'Conflicting settlement approval fields.',
-        'Approval email requires numeric customer/settlement IDs, creditor and four account digits.',
+        'Approval email requires numeric customer/settlement IDs and the last four of the account.',
         'Live processing dependencies are missing.',
         'Settlement status could not be verified; reconcile before repeating.',
         'Unrecognized settlement approval processing stage.',
