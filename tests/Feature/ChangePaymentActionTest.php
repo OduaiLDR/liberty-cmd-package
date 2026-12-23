@@ -171,6 +171,16 @@ final class ChangePaymentGatewayFake implements PmodExecutionGateway
         return ['file_name' => $fileName, 'description' => $description];
     }
 
+    public function getGatewayHold(PmodWorkItem $workItem): array
+    {
+        return ['on_hold' => false, 'reason' => null];
+    }
+
+    public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array
+    {
+        return [];
+    }
+
     public function createDebt(PmodWorkItem $workItem, array $payload): array
     {
         return ['debt_id' => 'fake-debt', 'payload' => $payload];

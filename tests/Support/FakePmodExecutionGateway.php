@@ -50,6 +50,9 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
      */
     public array $voidSettlementResponses = [];
 
+    /** @var list<string> Settlement ids that fail to void. */
+    public array $failingVoids = [];
+
     /**
      * @var array<string, array<string, mixed>>
      */
@@ -87,6 +90,14 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
      */
     public array $callOrder = [];
 
+    /** @var array{on_hold: bool, reason: ?string} */
+    public array $gatewayHold = ['on_hold' => false, 'reason' => null];
+
+    /** @var list<string> */
+    public array $holdReleaseNotes = [];
+
+    public ?string $getGatewayHoldException = null;
+    public ?string $requestHoldReleaseException = null;
     public ?string $uploadContactDocumentException = null;
     public ?string $addBankAccountException = null;
     public ?string $createDebtException     = null;
@@ -170,6 +181,10 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
             'settlement_id' => $settlementId,
         ];
 
+        if (in_array($settlementId, $this->failingVoids, true)) {
+            throw new RuntimeException('Failed to void settlement offer');
+        }
+
         return $this->voidSettlementResponses[$settlementId] ?? ['settlement_id' => $settlementId, 'status' => 'voided'];
     }
 
@@ -238,6 +253,30 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
         }
 
         return ['document_id' => 'doc-' . count($this->documentUploads), 'status' => 'uploaded'];
+    }
+
+    public function getGatewayHold(PmodWorkItem $workItem): array
+    {
+        $this->callOrder[] = 'getGatewayHold';
+
+        if ($this->getGatewayHoldException !== null) {
+            throw new RuntimeException($this->getGatewayHoldException);
+        }
+
+        return $this->gatewayHold;
+    }
+
+    public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array
+    {
+        $this->callOrder[] = 'requestHoldRelease';
+
+        if ($this->requestHoldReleaseException !== null) {
+            throw new RuntimeException($this->requestHoldReleaseException);
+        }
+
+        $this->holdReleaseNotes[] = $notes;
+
+        return [];
     }
 
     public function createDebt(PmodWorkItem $workItem, array $payload): array

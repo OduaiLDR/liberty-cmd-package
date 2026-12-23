@@ -59,4 +59,25 @@ final class SkipPaymentActionTest extends TestCase
         self::assertStringContainsString('Request Status: Successful', $gateway->notes[0]['content']);
         self::assertStringContainsString('Action: Skip Payment', $gateway->notes[0]['content']);
     }
+
+    public function test_a_settlement_that_fails_to_void_is_reported(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->transactions = [['draft_id' => 'draft-1', 'process_date' => '2026-05-15', 'amount' => '150.00']];
+        $gateway->failingVoids = ['set-9'];
+
+        $result = (new SkipPaymentAction($gateway, allowLiveDraftUpdates: true))->handle($this->makeWorkItem([
+            'settlementIds' => ['set-8', 'set-9'],
+            'originalDates' => ['2026-05-15'],
+            'targetDates' => ['2026-06-15'],
+            'amounts' => ['150.00'],
+        ]));
+
+        self::assertSame('partial_update', $result->status);
+        self::assertSame(1, $result->metadata['settlements_voided']);
+        self::assertCount(1, $gateway->draftUpdates);
+        self::assertStringContainsString('Request Status: Partial', $gateway->notes[0]['content']);
+        self::assertStringContainsString('Settlement set-9 could not be voided', $gateway->notes[0]['content']);
+        self::assertStringNotContainsString('set-8', $gateway->notes[0]['content']);
+    }
 }

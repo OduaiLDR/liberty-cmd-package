@@ -166,7 +166,7 @@ final class AddBankAccountActionTest extends TestCase
 
         self::assertSame('updated', $result->status);
         self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
-        self::assertSame(['uploadContactDocument', 'addBankAccount'], $gateway->callOrder);
+        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold'], $gateway->callOrder);
     }
 
     public function test_captures_when_live_updates_disabled(): void
@@ -209,7 +209,7 @@ final class AddBankAccountActionTest extends TestCase
         $result = $action->handle($this->makeWorkItem($this->request()));
 
         self::assertSame('updated', $result->status);
-        self::assertSame(['uploadContactDocument', 'addBankAccount'], $gateway->callOrder);
+        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold'], $gateway->callOrder);
 
         self::assertCount(1, $gateway->documentUploads);
         self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
@@ -254,6 +254,65 @@ final class AddBankAccountActionTest extends TestCase
         $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
         self::assertSame('Jane Doe', $gateway->bankAccountCalls[0]['payload']['account_holder_name']);
+    }
+
+    // --- Gateway hold after the change ---
+
+    public function test_asks_forth_to_release_a_hold_the_new_bank_account_can_clear(): void
+    {
+        foreach (['Banking Information Changed', 'Invalid Bank Account', 'Authorization Invalid'] as $reason) {
+            $gateway = new FakePmodExecutionGateway();
+            $gateway->gatewayHold = ['on_hold' => true, 'reason' => $reason];
+
+            $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+            self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold', 'requestHoldRelease'], $gateway->callOrder);
+            self::assertSame(['Updated authorization uploaded for your review, please release hold. Thank you.'], $gateway->holdReleaseNotes);
+            self::assertSame('release_requested', $result->metadata['gateway_hold']['result']);
+            self::assertStringContainsString("Gateway Hold: {$reason}. Release requested.", $gateway->notes[0]['content']);
+        }
+    }
+
+    public function test_leaves_a_hold_with_another_cause_for_a_person(): void
+    {
+        foreach (['Client Requests Account Closure', 'Returned Payments Hold', null] as $reason) {
+            $gateway = new FakePmodExecutionGateway();
+            $gateway->gatewayHold = ['on_hold' => true, 'reason' => $reason];
+
+            $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+            self::assertSame('updated', $result->status);
+            self::assertSame([], $gateway->holdReleaseNotes);
+            self::assertSame('needs_review', $result->metadata['gateway_hold']['result']);
+            self::assertStringContainsString('Gateway Hold: ' . ($reason ?? 'Unknown reason') . '. Release not requested, please review.', $gateway->notes[0]['content']);
+        }
+    }
+
+    public function test_asks_for_nothing_when_the_client_is_not_on_hold(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+        self::assertSame([], $gateway->holdReleaseNotes);
+        self::assertSame('not_on_hold', $result->metadata['gateway_hold']['result']);
+        self::assertStringContainsString('Gateway Hold: None', $gateway->notes[0]['content']);
+    }
+
+    public function test_a_hold_problem_never_fails_the_finished_bank_change(): void
+    {
+        foreach (['getGatewayHoldException', 'requestHoldReleaseException'] as $failure) {
+            $gateway = new FakePmodExecutionGateway();
+            $gateway->gatewayHold = ['on_hold' => true, 'reason' => 'Banking Information Changed'];
+            $gateway->{$failure} = 'Forth is down';
+
+            $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+            self::assertSame('updated', $result->status);
+            self::assertSame('failed', $result->metadata['gateway_hold']['result']);
+            self::assertCount(1, $gateway->bankAccountCalls);
+            self::assertStringContainsString('Release could not be requested, please check the hold in Forth.', $gateway->notes[0]['content']);
+        }
     }
 
     // --- Edge cases ---

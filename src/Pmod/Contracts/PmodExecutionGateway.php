@@ -54,6 +54,18 @@ interface PmodExecutionGateway
      */
     public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array;
 
+    /**
+     * The client's current Forth gateway hold. The reason is Forth's own label, e.g. "Banking Information Changed".
+     * @return array{on_hold: bool, reason: ?string}
+     */
+    public function getGatewayHold(PmodWorkItem $workItem): array;
+
+    /**
+     * Asks Forth to release the client's gateway hold. Forth reviews the request, so the hold can stay for a while.
+     * @return array<string, mixed>
+     */
+    public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array;
+
     /** @param array<string, mixed> $payload @return array<string, mixed> */
     public function createDebt(PmodWorkItem $workItem, array $payload): array;
 

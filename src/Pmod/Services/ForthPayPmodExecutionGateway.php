@@ -536,7 +536,8 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         $response = $this->crmClient($workItem->tenantId)
             ->post("/settlements/{$settlementId}/void");
 
-        if (!$response->successful()) {
+        // Forth can answer HTTP 200 with an error in status.code.
+        if (!$response->successful() || (int) ($response->json('status.code') ?? 200) >= 400) {
             Log::error('PMOD: Failed to void settlement offer', [
                 'settlement_id' => $settlementId,
                 'tenant_id' => $workItem->tenantId,
@@ -1334,6 +1335,54 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         $data = $response->json('response', []);
         Log::info('PMOD: Bank account added', ['contact_id' => $workItem->contactId]);
         return $data;
+    }
+
+    public function getGatewayHold(PmodWorkItem $workItem): array
+    {
+        // Forth Pay's client id is the CRM contact id (checked on both accounts, 2026-12-23).
+        $response = $this->payClient($workItem->tenantId)->get("/clients/{$workItem->contactId}");
+        $onHold = $response->json('response.on_hold');
+
+        if (!$response->successful() || !is_bool($onHold)) {
+            Log::error('PMOD: Failed to read the gateway hold', [
+                'contact_id' => $workItem->contactId,
+                'status'     => $response->status(),
+            ]);
+            throw new \RuntimeException('Failed to read the gateway hold');
+        }
+
+        return ['on_hold' => $onHold, 'reason' => $response->json('response.hold_reason')];
+    }
+
+    public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array
+    {
+        Log::info('PMOD: Requesting gateway hold release', [
+            'contact_id' => $workItem->contactId,
+            'tenant_id'  => $workItem->tenantId,
+            'dry_run'    => $workItem->dryRun,
+        ]);
+
+        if ($workItem->dryRun) {
+            return ['status' => 'dry_run'];
+        }
+
+        $response = $this->payClient($workItem->tenantId)
+            ->post("/clients/{$workItem->contactId}/request-release", array_filter([
+                'reply_to_email' => config('services.pmod.hold_release_reply_to'),
+                'notes'          => $notes,
+            ]));
+
+        // Forth can answer HTTP 200 with an error in status.code.
+        if (!$response->successful() || (int) ($response->json('status.code') ?? 200) >= 400) {
+            Log::error('PMOD: Failed to request the gateway hold release', [
+                'contact_id' => $workItem->contactId,
+                'status'     => $response->status(),
+                'response'   => $response->body(),
+            ]);
+            throw new \RuntimeException('Failed to request the gateway hold release');
+        }
+
+        return $response->json('response') ?? [];
     }
 
     public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array

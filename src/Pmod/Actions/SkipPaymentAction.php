@@ -125,11 +125,13 @@ final class SkipPaymentAction implements PmodActionHandler
         }
 
         $voidResults = [];
+        $failedVoids = [];
         foreach ($settlementIds as $settlementId) {
             try {
                 $voidResults[] = $this->gateway->voidSettlementOffer($workItem, $settlementId);
             } catch (\Throwable $e) {
                 $voidResults[] = ['error' => $e->getMessage(), 'settlement_id' => $settlementId];
+                $failedVoids[] = $settlementId;
             }
         }
 
@@ -146,7 +148,7 @@ final class SkipPaymentAction implements PmodActionHandler
 
         $noteLines = [
             'Skip Payment Request:',
-            'Request Status: Successful',
+            'Request Status: ' . ($failedVoids === [] ? 'Successful' : 'Partial — see errors'),
             'Name: ' . ($workItem->normalizedPayload['name'] ?? 'Client'),
             'Customer Id: ' . $workItem->contactId,
             'Action: Skip Payment',
@@ -159,6 +161,10 @@ final class SkipPaymentAction implements PmodActionHandler
             $noteLines[] = 'Add Payment Amount: $' . number_format((float) $update['amount'], 2);
         }
         
+        foreach ($failedVoids as $settlementId) {
+            $noteLines[] = "Settlement {$settlementId} could not be voided, please void it in Forth.";
+        }
+
         $noteLines[] = 'Dedicated Account Balance:';
         $noteLines[] = 'Total Fees Schedule:';
         $noteLines[] = 'User: ' . ($workItem->requestedBy ?? 'Client');
@@ -167,9 +173,9 @@ final class SkipPaymentAction implements PmodActionHandler
         $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
 
         return new PmodResult(
-            status: 'updated',
+            status: $failedVoids === [] ? 'updated' : 'partial_update',
             message: sprintf('Skip Payment updated %d draft(s) for contact [%s].', count($updateResults), $workItem->contactId),
-            metadata: ['action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId, 'drafts_updated' => count($updateResults), 'settlements_voided' => count($voidResults), 'update_results' => $updateResults, 'void_results' => $voidResults],
+            metadata: ['action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId, 'drafts_updated' => count($updateResults), 'settlements_voided' => count($voidResults) - count($failedVoids), 'update_results' => $updateResults, 'void_results' => $voidResults],
         );
     }
 

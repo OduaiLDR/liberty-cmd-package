@@ -46,11 +46,13 @@ final class PmodLumpSumAction implements PmodActionHandler
 
         $settlementIds = $workItem->settlementIds;
         $voidResults   = [];
+        $failedVoids   = [];
         foreach ($settlementIds as $settlementId) {
             try {
                 $voidResults[] = $this->gateway->voidSettlementOffer($workItem, $settlementId);
             } catch (\Throwable $e) {
                 $voidResults[] = ['error' => $e->getMessage(), 'settlement_id' => $settlementId];
+                $failedVoids[] = $settlementId;
             }
         }
 
@@ -69,12 +71,15 @@ final class PmodLumpSumAction implements PmodActionHandler
             sprintf('  Process Date : %s', $processDate),
         ];
         if (count($voidResults) > 0) {
-            $noteLines[] = 'Settlements Voided: ' . count($voidResults);
+            $noteLines[] = 'Settlements Voided: ' . (count($voidResults) - count($failedVoids));
+        }
+        foreach ($failedVoids as $settlementId) {
+            $noteLines[] = "Settlement {$settlementId} could not be voided, please void it in Forth.";
         }
         $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
 
         return new PmodResult(
-            status: 'updated',
+            status: $failedVoids === [] ? 'updated' : 'partial_update',
             message: sprintf('Lump Sum Payment of $%s created for contact [%s] on %s.', number_format((float) $totalAmount, 2), $workItem->contactId, $processDate),
             metadata: ['action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId, 'total_amount' => $totalAmount, 'process_date' => $processDate, 'draft_result' => $draftResult, 'void_results' => $voidResults],
         );
