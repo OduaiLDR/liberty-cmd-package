@@ -105,6 +105,7 @@ final class PmodWorkItemFactory
             increaseAmount: self::nullableString($normalizedPayload['increase_amount'] ?? null),
             totalAmount: self::nullableString($normalizedPayload['total_amount'] ?? null) ?? self::nullableString($normalizedPayload['amount'] ?? null),
             frequency: self::nullableString($normalizedPayload['frequency'] ?? null),
+            attachments: self::attachments($normalizedPayload, ['banking_update', 'banking', 'bank_account']),
             paymentChange: [
                 'mode' => self::modeForAction($actionType),
                 'original_dates' => $originalDates,
@@ -249,6 +250,52 @@ final class PmodWorkItemFactory
         }
 
         return $structured;
+    }
+
+    /**
+     * Files sent with the request: a top-level `attachments` list (our documented contract) and the
+     * same list nested in a banking container, which is where the portal sends the signed bank
+     * authorization (`banking_update.attachments`, seen in production from 2026-11-17). Each item
+     * keeps its name, type and base64 content; an item with no content is dropped. structuredSubset()
+     * keeps scalars only, so without this the nested list never reached the work item.
+     *
+     * @param array<string, mixed> $payload
+     * @param list<string> $containerKeys
+     * @return list<array{file_name: string, content_type: ?string, content_base64: string}>
+     */
+    private static function attachments(array $payload, array $containerKeys): array
+    {
+        $lists = [$payload['attachments'] ?? null];
+        foreach ($containerKeys as $containerKey) {
+            $container = $payload[$containerKey] ?? null;
+            $lists[] = is_array($container) ? ($container['attachments'] ?? null) : null;
+        }
+
+        $attachments = [];
+        foreach ($lists as $list) {
+            if (! is_array($list)) {
+                continue;
+            }
+
+            foreach ($list as $item) {
+                if (! is_array($item)) {
+                    continue;
+                }
+
+                $content = $item['content_base64'] ?? $item['file_content'] ?? null;
+                if (! is_string($content) || trim($content) === '') {
+                    continue;
+                }
+
+                $attachments[] = [
+                    'file_name' => self::nullableString(is_scalar($item['file_name'] ?? null) ? $item['file_name'] : null) ?? 'attachment',
+                    'content_type' => self::nullableString(is_scalar($item['content_type'] ?? null) ? $item['content_type'] : null),
+                    'content_base64' => trim($content),
+                ];
+            }
+        }
+
+        return $attachments;
     }
 
     private static function monthsBetweenInclusive(string $startDate, string $endDate): ?string

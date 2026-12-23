@@ -1336,12 +1336,13 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         return $data;
     }
 
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array
     {
         Log::info('PMOD: Uploading contact document', [
             'contact_id' => $workItem->contactId,
             'tenant_id'  => $workItem->tenantId,
             'file_name'  => $fileName,
+            'doc_type'   => $docType,
             'dry_run'    => $workItem->dryRun,
         ]);
 
@@ -1350,14 +1351,21 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
             return ['document_id' => 'dry_run_' . uniqid(), 'status' => 'dry_run'];
         }
 
+        // POST /contacts/{id}/documents/upload takes a LIST of documents. This is the call the legacy
+        // bot made (UploadFile, pmodLdr.md) and the one DebtPlete's DPP::uploadDebtDocument() makes
+        // against api.forthcrm.com today. The old `/documents` + `content` body here was never right.
         $response = $this->crmClient($workItem->tenantId)
-            ->post("/contacts/{$workItem->contactId}/documents", [
-                'file_name'   => $fileName,
-                'description' => $description,
-                'content'     => $base64Content,
-            ]);
+            ->post("/contacts/{$workItem->contactId}/documents/upload", [[
+                'file_content' => $base64Content,
+                'file_url'     => '',
+                'file_name'    => $fileName,
+                'description'  => $description,
+                'doc_type'     => $docType,
+            ]]);
 
-        if (!$response->successful()) {
+        // Forth can answer HTTP 200 with an error in status.code, so check both (as DebtPlete does).
+        $statusCode = $response->json('status.code');
+        if (!$response->successful() || ($statusCode !== null && (int) $statusCode !== 200)) {
             Log::error('PMOD: Failed to upload contact document', [
                 'contact_id' => $workItem->contactId,
                 'status'     => $response->status(),

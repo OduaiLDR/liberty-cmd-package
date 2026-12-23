@@ -48,10 +48,11 @@ interface PmodExecutionGateway
     public function addBankAccount(PmodWorkItem $workItem, array $payload): array;
 
     /**
-     * Upload a base64-encoded document to the contact's CRM file tab.
+     * Upload a base64-encoded document to the contact's CRM file tab, filed under the given Forth
+     * document type id (ids differ per Forth account).
      * @return array<string, mixed>
      */
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array;
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array;
 
     /** @param array<string, mixed> $payload @return array<string, mixed> */
     public function createDebt(PmodWorkItem $workItem, array $payload): array;
