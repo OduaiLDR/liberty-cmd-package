@@ -71,24 +71,24 @@ final class PmodDebtMatcher
 
         // Each narrowing is applied only when it leaves something behind, so a
         // payload carrying a stale balance cannot wipe out a correct name match.
-        $candidates = self::narrow($candidates, static fn(array $debt): bool =>
-        $accountNumber !== null && (
-            self::text($debt['og_account_num'] ?? null) === $accountNumber
-            || self::text($debt['creditor_account_num'] ?? null) === $accountNumber
-        ));
+        $candidates = self::narrow($candidates, static fn (array $debt): bool =>
+            $accountNumber !== null && (
+                self::text($debt['og_account_num'] ?? null) === $accountNumber
+                || self::text($debt['creditor_account_num'] ?? null) === $accountNumber
+            ));
 
-        $candidates = self::narrow($candidates, static fn(array $debt): bool =>
-        $balance !== null && (
-            self::money($debt['original_debt_amount'] ?? null) === $balance
-            || self::money($debt['current_debt_amount'] ?? null) === $balance
-        ));
+        $candidates = self::narrow($candidates, static fn (array $debt): bool =>
+            $balance !== null && (
+                self::money($debt['original_debt_amount'] ?? null) === $balance
+                || self::money($debt['current_debt_amount'] ?? null) === $balance
+            ));
 
         // The VBA only removed rows flagged as included in the program, which is
         // what `enrolled` mirrors. Preferred rather than required: a contact whose
         // debts are all enrolled=0 should still be actionable when the match is
         // otherwise unambiguous.
-        $candidates = self::narrow($candidates, static fn(array $debt): bool =>
-        (string) ($debt['enrolled'] ?? '') === '1');
+        $candidates = self::narrow($candidates, static fn (array $debt): bool =>
+            (string) ($debt['enrolled'] ?? '') === '1');
 
         if (count($candidates) === 1) {
             return ['debt' => $candidates[0], 'reason' => 'matched', 'candidates' => $total];

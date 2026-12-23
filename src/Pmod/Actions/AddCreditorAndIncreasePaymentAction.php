@@ -152,8 +152,8 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
         $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
 
         return new PmodResult(
-            status: empty($updateErrors) ? 'updated' : 'captured_for_manual_review',
-            message: sprintf('Add Creditor and Increase Payment: debt created, %d draft(s) updated for contact [%s].', count($updateResults), $workItem->contactId),
+            status:   empty($updateErrors) ? 'updated' : 'captured_for_manual_review',
+            message:  sprintf('Add Creditor and Increase Payment: debt created, %d draft(s) updated for contact [%s].', count($updateResults), $workItem->contactId),
             metadata: [
                 'action_type'    => $workItem->actionType->value,
                 'contact_id'     => $workItem->contactId,
@@ -177,8 +177,8 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
         ]));
 
         return new PmodResult(
-            status: 'captured_for_manual_review',
-            message: $message,
+            status:   'captured_for_manual_review',
+            message:  $message,
             metadata: [...$metadata, 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
         );
     }

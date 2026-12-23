@@ -115,4 +115,68 @@ final class PmodWorkItemFactoryTest extends TestCase
         self::assertSame('6', $workItem->creditorChange['months_to_extend']);
         self::assertSame('325.50', $workItem->creditorChange['amount']);
     }
+
+    public function test_it_keeps_the_bank_authorization_the_portal_nests_in_banking_update(): void
+    {
+        // The portal's Updated Banking request shape, seen in production since 2026-11-17.
+        $content = base64_encode('%PDF-1.7 test authorization');
+        $workItem = PmodWorkItemFactory::fromWebhookPayload(
+            normalizedPayload: [
+                'action' => 'Updated Banking',
+                'requested_by' => 'Client',
+                'customer_id' => '542851741',
+                'tenant_id' => 'ldr',
+                'banking_update' => [
+                    'bank_name' => 'Test Bank',
+                    'account_type' => 'Checking',
+                    'account_number' => '000123456789',
+                    'routing_number' => '021000021',
+                    'account_holder_name' => 'Test Client',
+                    'attachments' => [[
+                        'file_name' => 'DPG Amended Payment Schedule(12-14-2026).pdf',
+                        'content_type' => 'application/pdf',
+                        'content_base64' => $content,
+                    ]],
+                ],
+            ],
+            rawPayload: [],
+            tenantId: 'ldr',
+            idempotencyKey: 'idem-bank',
+        );
+
+        self::assertSame(PmodActionType::ADD_BANK_ACCOUNT, $workItem->actionType);
+        self::assertSame([[
+            'file_name' => 'DPG Amended Payment Schedule(12-14-2026).pdf',
+            'content_type' => 'application/pdf',
+            'content_base64' => $content,
+        ]], $workItem->attachments);
+        // The banking fields stay scalar-only; the file lives on the work item, not in bankingUpdate.
+        self::assertArrayNotHasKey('attachments', $workItem->bankingUpdate);
+        self::assertSame('021000021', $workItem->bankingUpdate['routing_number']);
+    }
+
+    public function test_it_accepts_top_level_attachments_and_drops_items_without_content(): void
+    {
+        $workItem = PmodWorkItemFactory::fromWebhookPayload(
+            normalizedPayload: [
+                'action' => 'Updated Banking',
+                'requested_by' => 'Client',
+                'customer_id' => '123',
+                'attachments' => [
+                    ['file_name' => 'auth.pdf', 'content_type' => 'application/pdf', 'content_base64' => 'QUJD'],
+                    ['file_name' => 'empty.pdf', 'content_base64' => '   '],
+                    ['file_content' => 'REVG'],
+                    'not-an-item',
+                ],
+            ],
+            rawPayload: [],
+            tenantId: 'ldr',
+            idempotencyKey: 'idem-top',
+        );
+
+        self::assertSame([
+            ['file_name' => 'auth.pdf', 'content_type' => 'application/pdf', 'content_base64' => 'QUJD'],
+            ['file_name' => 'attachment', 'content_type' => null, 'content_base64' => 'REVG'],
+        ], $workItem->attachments);
+    }
 }

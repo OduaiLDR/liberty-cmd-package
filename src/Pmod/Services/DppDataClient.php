@@ -42,6 +42,10 @@ final class DppDataClient
             tenantKeys: [
                 'ldr' => (string) config('services.dpp_post.ldr', ''),
                 'plaw' => (string) config('services.dpp_post.plaw', ''),
+                // Lending Tower and CCS: the keys behind the workbook's UpdateCRMDataLT / UpdateCRMDataCCS
+                // (referral-commissions:process). Same endpoint, per-org key.
+                'lt' => (string) config('services.dpp_post.lt', ''),
+                'ccs' => (string) config('services.dpp_post.ccs', ''),
             ],
         );
     }
@@ -54,6 +58,21 @@ final class DppDataClient
     public function addNote(string $tenant, string $contactId, string $note, bool $dryRun = false): bool
     {
         return $this->updateRecord($tenant, $contactId, 'notebody', $note, $dryRun);
+    }
+
+    /**
+     * Validate that a tenant has a configured DPP post key without sending a request.
+     */
+    public function assertConfigured(string $tenant): void
+    {
+        $tenant = strtolower(trim($tenant));
+        $key = trim($this->tenantKeys[$tenant] ?? '', " \t\n\r\0\x0B/");
+
+        if ($key === '') {
+            throw new RuntimeException(
+                "No DPP post API key configured for tenant {$tenant}. Set DPP_POST_API_KEY_" . strtoupper($tenant) . ' in .env.'
+            );
+        }
     }
 
     /**
@@ -77,12 +96,8 @@ final class DppDataClient
             return true;
         }
 
+        $this->assertConfigured($tenant);
         $key = trim($this->tenantKeys[$tenant] ?? '', " \t\n\r\0\x0B/");
-        if ($key === '') {
-            throw new RuntimeException(
-                "No DPP post API key configured for tenant {$tenant}. Set DPP_POST_API_KEY_" . strtoupper($tenant) . ' in .env.'
-            );
-        }
 
         // Build the URL exactly like the VBA: /post/{key}/?updaterecord={id}&{field}={value}.
         // rawurlencode the value (space -> %20, parens -> %28/%29) so titles like

@@ -78,7 +78,7 @@ final class TestPmodHandler extends Command
             'creditor_id'    => $this->option('creditor-id'),
             'balance'        => $this->option('balance'),
             'account_number' => $this->option('account-number'),
-        ], static fn(mixed $v): bool => $v !== null && $v !== '');
+        ], static fn (mixed $v): bool => $v !== null && $v !== '');
 
         if ($creditorChange !== []) {
             $payload['creditor_change'] = $creditorChange;
@@ -89,14 +89,14 @@ final class TestPmodHandler extends Command
             'account_number'      => $this->option('bank-account-number'),
             'account_type'        => $this->option('account-type'),
             'account_holder_name' => $this->option('account-holder'),
-        ], static fn(mixed $v): bool => $v !== null && $v !== '');
+        ], static fn (mixed $v): bool => $v !== null && $v !== '');
 
         if ($bankingUpdate !== []) {
             $payload['banking_update'] = $bankingUpdate;
         }
 
         $settlementIds = array_values(array_filter(array_map(
-            static fn(mixed $value): string => trim((string) $value),
+            static fn (mixed $value): string => trim((string) $value),
             (array) $this->option('settlement_id'),
         )));
 
@@ -123,7 +123,7 @@ final class TestPmodHandler extends Command
         } catch (\InvalidArgumentException $exception) {
             $this->error($exception->getMessage());
             $this->line('Available action values: ' . implode(', ', array_map(
-                static fn(PmodActionType $type): string => $type->value,
+                static fn (PmodActionType $type): string => $type->value,
                 PmodActionType::cases(),
             )));
 
@@ -155,7 +155,7 @@ final class TestPmodHandler extends Command
             $this->table(
                 ['Key', 'Value'],
                 collect($result->metadata)->map(
-                    static fn(mixed $value, string|int $key): array => [
+                    static fn (mixed $value, string|int $key): array => [
                         (string) $key,
                         is_array($value) ? json_encode($value) : (string) $value,
                     ],

@@ -159,6 +159,7 @@ final class PmodIncreasePaymentsActionTest extends TestCase
         self::assertSame(1, $result->metadata['drafts_updated']);
         self::assertCount(1, $result->metadata['errors']);
         self::assertSame('bad', $result->metadata['errors'][0]['draft_id']);
+        self::assertStringContainsString('Request Status: Partial', $gateway->notes[0]['content']);
     }
 
     public function test_dry_run_short_circuits_before_any_mutation(): void

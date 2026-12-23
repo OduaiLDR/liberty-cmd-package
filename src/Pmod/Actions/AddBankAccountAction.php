@@ -9,9 +9,22 @@ use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Throwable;
 
 final class AddBankAccountAction implements PmodActionHandler
 {
+    /**
+     * Forth document type the signed bank authorization is filed under, per Forth account. 29 is the
+     * Forth system type "ACH Authorization", the same id in the LDR and Progress Law accounts (read
+     * from GET /documents/types on both, 2026-12-23) and the legacy bot's value (UploadFile,
+     * Docs/pmodLdr.md). Custom types differ per account, so an account not listed here captures for
+     * manual review rather than filing the authorization under a guessed type.
+     */
+    private const AUTHORIZATION_DOC_TYPE = [
+        'LDR'  => '29',
+        'PLAW' => '29',
+    ];
+
     public function __construct(
         private readonly PmodExecutionGateway $gateway,
         private readonly bool $allowLiveDraftUpdates = false,
@@ -40,10 +53,53 @@ final class AddBankAccountAction implements PmodActionHandler
             ]);
         }
 
+        // ABA routing numbers are 9 digits; the legacy bot refused anything else (Len = 9).
+        if (preg_match('/^\d{9}$/', (string) $bankingUpdate['routing_number']) !== 1) {
+            return $this->capture($workItem, 'Add Bank Account requires a 9-digit routing number.', ['reason' => 'invalid_routing_number']);
+        }
+
+        // The legacy bot never changed a bank account without the client's signed authorization: an
+        // email with no attachment was archived unprocessed. Here it is sent for manual review instead.
+        $authorization = $this->authorizationDocument($workItem);
+        if ($authorization === null) {
+            return $this->capture($workItem, 'Add Bank Account requires the signed authorization document.', [
+                'reason'               => 'missing_authorization_document',
+                'attachments_received' => count($workItem->attachments),
+            ]);
+        }
+
+        $docType = self::AUTHORIZATION_DOC_TYPE[$workItem->company->value] ?? null;
+        if ($docType === null) {
+            return $this->capture($workItem, sprintf('No authorization document type is set up for %s yet.', $workItem->company->value), [
+                'reason'        => 'authorization_document_type_unknown',
+                'authorization' => $this->describe($authorization),
+            ]);
+        }
+
         if (!$this->allowLiveDraftUpdates || $workItem->dryRun) {
             return $this->capture($workItem, 'Add Bank Account matched but live updates are disabled.', [
-                'reason'       => $workItem->dryRun ? 'dry_run_only' : 'live_draft_updates_disabled',
-                'banking_data' => array_keys($bankingUpdate),
+                'reason'        => $workItem->dryRun ? 'dry_run_only' : 'live_draft_updates_disabled',
+                'banking_data'  => array_keys($bankingUpdate),
+                'authorization' => $this->describe($authorization) + ['doc_type' => $docType],
+            ]);
+        }
+
+        // Authorization first, then the bank change. If the upload fails nothing has changed in
+        // Forth, so a person can finish it; the reverse order could leave a new account with no
+        // authorization on file. (The bot changed the bank first, then uploaded.)
+        try {
+            $upload = $this->gateway->uploadContactDocument(
+                $workItem,
+                $authorization['content_base64'],
+                $authorization['file_name'],
+                'Bank account authorization - client portal request',
+                $docType,
+            );
+        } catch (Throwable $exception) {
+            return $this->capture($workItem, 'Uploading the signed authorization failed, so the bank account was not changed.', [
+                'reason'        => 'authorization_upload_failed',
+                'error'         => $exception->getMessage(),
+                'authorization' => $this->describe($authorization) + ['doc_type' => $docType],
             ]);
         }
 
@@ -65,8 +121,9 @@ final class AddBankAccountAction implements PmodActionHandler
             'Customer Id: ' . $workItem->contactId,
             'Action: Add Bank Account',
             'Account Type: ' . $bankingUpdate['account_type'],
-            'Routing Number: ***' . substr($bankingUpdate['routing_number'], -4),
-            'Account Number: ***' . substr($bankingUpdate['account_number'], -4),
+            'Routing Number: ***' . substr((string) $bankingUpdate['routing_number'], -4),
+            'Account Number: ***' . substr((string) $bankingUpdate['account_number'], -4),
+            'Authorization: Uploaded (' . $authorization['file_name'] . ')',
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
@@ -76,12 +133,58 @@ final class AddBankAccountAction implements PmodActionHandler
             status:   'updated',
             message:  sprintf('Add Bank Account completed for contact [%s].', $workItem->contactId),
             metadata: [
-                'action_type'         => $workItem->actionType->value,
-                'contact_id'          => $workItem->contactId,
-                'account_type'        => $bankingUpdate['account_type'],
-                'bank_account_result' => $result,
+                'action_type'          => $workItem->actionType->value,
+                'contact_id'           => $workItem->contactId,
+                'account_type'         => $bankingUpdate['account_type'],
+                'authorization'        => $this->describe($authorization) + ['doc_type' => $docType],
+                'authorization_upload' => $upload,
+                'bank_account_result'  => $result,
             ],
         );
+    }
+
+    /**
+     * The first attachment whose content is valid, non-empty base64.
+     *
+     * @return array{file_name: string, content_type: ?string, content_base64: string, bytes: int}|null
+     */
+    private function authorizationDocument(PmodWorkItem $workItem): ?array
+    {
+        foreach ($workItem->attachments as $attachment) {
+            $content = $attachment['content_base64'] ?? null;
+            if (!is_string($content) || $content === '') {
+                continue;
+            }
+
+            $decoded = base64_decode($content, true);
+            if ($decoded === false || $decoded === '') {
+                continue;
+            }
+
+            return [
+                'file_name'      => (string) ($attachment['file_name'] ?? 'Bank authorization.pdf'),
+                'content_type'   => isset($attachment['content_type']) ? (string) $attachment['content_type'] : null,
+                'content_base64' => $content,
+                'bytes'          => strlen($decoded),
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * What the result and notes may say about the authorization: never its content.
+     *
+     * @param array{file_name: string, content_type: ?string, bytes: int} $authorization
+     * @return array{file_name: string, content_type: ?string, bytes: int}
+     */
+    private function describe(array $authorization): array
+    {
+        return [
+            'file_name'    => $authorization['file_name'],
+            'content_type' => $authorization['content_type'],
+            'bytes'        => $authorization['bytes'],
+        ];
     }
 
     /** @param array<string, mixed> $metadata */

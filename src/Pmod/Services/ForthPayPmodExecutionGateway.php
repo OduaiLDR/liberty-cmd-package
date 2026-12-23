@@ -132,6 +132,92 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
             ]);
     }
 
+    /**
+     * A contact's Forth tasks, open and completed: GET /contacts/{id}/tasks.
+     *
+     * Forth returns at most the contact's OLDEST 100 tasks (response.results) plus the real total
+     * (response.count), and ignores page/limit/per_page/perPage (verified 2026-12-01). So when
+     * total > count(tasks) the list is cut off and the newest tasks are missing; callers must not
+     * read "not in the list" as "doesn't exist" then.
+     * Returns null when the call fails, so the caller can tell "no tasks" from "couldn't check".
+     *
+     * @return array{tasks: list<array<string, mixed>>, total: int}|null
+     */
+    public function getContactTasks(string $tenantId, string $contactId): ?array
+    {
+        try {
+            $response = $this->crmClient($tenantId)->get("/contacts/{$contactId}/tasks");
+        } catch (\Throwable $e) {
+            Log::warning('Forth tasks: list failed', [
+                'tenant_id' => $tenantId,
+                'contact_id' => $contactId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        $results = $response->json('response.results');
+        if (!$response->successful() || !is_array($results) || !array_is_list($results)) {
+            Log::warning('Forth tasks: list rejected or unexpected shape', [
+                'tenant_id' => $tenantId,
+                'contact_id' => $contactId,
+                'status' => $response->status(),
+            ]);
+
+            return null;
+        }
+
+        $count = $response->json('response.count');
+
+        return [
+            'tasks' => $results,
+            'total' => is_numeric($count) ? max((int) $count, count($results)) : count($results),
+        ];
+    }
+
+    /**
+     * Create a Forth CRM task: POST /tasks. Returns the new task id, or null on failure.
+     * Never retried here: a timeout may still have created the task, and the next run's
+     * open-task check is what prevents a duplicate.
+     *
+     * @param array<string, mixed> $payload
+     */
+    public function createTask(string $tenantId, array $payload): ?string
+    {
+        $context = [
+            'tenant_id' => $tenantId,
+            'contact_id' => $payload['contact_id'] ?? null,
+            'defined_task' => $payload['defined_task'] ?? null,
+        ];
+
+        try {
+            $response = $this->crmClient($tenantId)->post('/tasks', $payload);
+        } catch (\Throwable $e) {
+            Log::error('Forth tasks: create failed', $context + ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        $code = $response->json('status.code');
+        $id = $response->json('response.id') ?? $response->json('data.id');
+        $okCode = $code === null || (is_numeric($code) && (int) $code >= 200 && (int) $code < 300);
+
+        if (!$response->successful() || !$okCode || !is_scalar($id) || !ctype_digit((string) $id)) {
+            Log::error('Forth tasks: create rejected', $context + [
+                'status' => $response->status(),
+                'api_code' => $code,
+                'response' => mb_substr($response->body(), 0, 500),
+            ]);
+
+            return null;
+        }
+
+        Log::info('Forth tasks: created', $context + ['task_id' => (string) $id]);
+
+        return (string) $id;
+    }
+
     public function getContactTransactions(PmodWorkItem $workItem): array
     {
         Log::info('PMOD: Fetching contact transactions via ForthPay reports', [
@@ -1250,12 +1336,13 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         return $data;
     }
 
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array
     {
         Log::info('PMOD: Uploading contact document', [
             'contact_id' => $workItem->contactId,
             'tenant_id'  => $workItem->tenantId,
             'file_name'  => $fileName,
+            'doc_type'   => $docType,
             'dry_run'    => $workItem->dryRun,
         ]);
 
@@ -1264,14 +1351,21 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
             return ['document_id' => 'dry_run_' . uniqid(), 'status' => 'dry_run'];
         }
 
+        // POST /contacts/{id}/documents/upload takes a LIST of documents. This is the call the legacy
+        // bot made (UploadFile, pmodLdr.md) and the one DebtPlete's DPP::uploadDebtDocument() makes
+        // against api.forthcrm.com today. The old `/documents` + `content` body here was never right.
         $response = $this->crmClient($workItem->tenantId)
-            ->post("/contacts/{$workItem->contactId}/documents", [
-                'file_name'   => $fileName,
-                'description' => $description,
-                'content'     => $base64Content,
-            ]);
+            ->post("/contacts/{$workItem->contactId}/documents/upload", [[
+                'file_content' => $base64Content,
+                'file_url'     => '',
+                'file_name'    => $fileName,
+                'description'  => $description,
+                'doc_type'     => $docType,
+            ]]);
 
-        if (!$response->successful()) {
+        // Forth can answer HTTP 200 with an error in status.code, so check both (as DebtPlete does).
+        $statusCode = $response->json('status.code');
+        if (!$response->successful() || ($statusCode !== null && (int) $statusCode !== 200)) {
             Log::error('PMOD: Failed to upload contact document', [
                 'contact_id' => $workItem->contactId,
                 'status'     => $response->status(),

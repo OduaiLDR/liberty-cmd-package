@@ -6,6 +6,7 @@ namespace Cmd\Reports\Tests\Unit\Pmod\Actions;
 
 use Cmd\Reports\Pmod\Actions\AddBankAccountAction;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Cmd\Reports\Pmod\Enums\PmodCompany;
 use Cmd\Reports\Tests\Support\FakePmodExecutionGateway;
 use Cmd\Reports\Tests\TestCase;
 
@@ -21,6 +22,25 @@ final class AddBankAccountActionTest extends TestCase
         ];
     }
 
+    /** The signed authorization as the portal sends it (banking_update.attachments). */
+    private function authorization(): array
+    {
+        return [[
+            'file_name'      => 'DPG Amended Payment Schedule(12-14-2026).pdf',
+            'content_type'   => 'application/pdf',
+            'content_base64' => base64_encode('%PDF-1.7 signed authorization'),
+        ]];
+    }
+
+    private function request(array $overrides = []): array
+    {
+        return array_merge([
+            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
+            'bankingUpdate' => $this->validBanking(),
+            'attachments'   => $this->authorization(),
+        ], $overrides);
+    }
+
     // --- Unit: validation / capture paths ---
 
     public function test_captures_when_banking_update_is_empty(): void
@@ -28,15 +48,13 @@ final class AddBankAccountActionTest extends TestCase
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => [],
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => []])));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertSame('missing_banking_info', $result->metadata['reason']);
         self::assertCount(1, $gateway->notes);
         self::assertCount(0, $gateway->bankAccountCalls);
+        self::assertCount(0, $gateway->documentUploads);
     }
 
     public function test_captures_when_account_number_missing(): void
@@ -46,10 +64,7 @@ final class AddBankAccountActionTest extends TestCase
         $banking = $this->validBanking();
         unset($banking['account_number']);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $banking,
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertSame('missing_required_fields', $result->metadata['reason']);
@@ -64,10 +79,7 @@ final class AddBankAccountActionTest extends TestCase
         $banking = $this->validBanking();
         unset($banking['routing_number']);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $banking,
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertContains('routing_number', $result->metadata['missing_fields']);
@@ -81,14 +93,80 @@ final class AddBankAccountActionTest extends TestCase
         $banking = $this->validBanking();
         unset($banking['account_type']);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $banking,
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertContains('account_type', $result->metadata['missing_fields']);
         self::assertCount(0, $gateway->bankAccountCalls);
+    }
+
+    public function test_captures_when_routing_number_is_not_nine_digits(): void
+    {
+        foreach (['02100002', '0210000211', '02100002X'] as $routing) {
+            $gateway = new FakePmodExecutionGateway();
+            $action  = new AddBankAccountAction($gateway, true);
+            $banking = ['routing_number' => $routing] + $this->validBanking();
+
+            $result = $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
+
+            self::assertSame('invalid_routing_number', $result->metadata['reason'], $routing);
+            self::assertCount(0, $gateway->documentUploads);
+            self::assertCount(0, $gateway->bankAccountCalls);
+        }
+    }
+
+    public function test_captures_when_the_signed_authorization_is_missing(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $action  = new AddBankAccountAction($gateway, true);
+
+        $result = $action->handle($this->makeWorkItem($this->request(['attachments' => []])));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('missing_authorization_document', $result->metadata['reason']);
+        self::assertSame(0, $result->metadata['attachments_received']);
+        self::assertCount(0, $gateway->documentUploads);
+        self::assertCount(0, $gateway->bankAccountCalls);
+        self::assertStringContainsString('signed authorization', $gateway->notes[0]['content']);
+    }
+
+    public function test_captures_when_the_attachment_is_not_valid_base64(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $action  = new AddBankAccountAction($gateway, true);
+
+        $result = $action->handle($this->makeWorkItem($this->request([
+            'attachments' => [['file_name' => 'auth.pdf', 'content_type' => 'application/pdf', 'content_base64' => 'not base64 !!']],
+        ])));
+
+        self::assertSame('missing_authorization_document', $result->metadata['reason']);
+        self::assertSame(1, $result->metadata['attachments_received']);
+        self::assertCount(0, $gateway->bankAccountCalls);
+    }
+
+    public function test_captures_for_an_account_without_an_authorization_document_type(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $action  = new AddBankAccountAction($gateway, true);
+
+        $result = $action->handle($this->makeWorkItem($this->request(['company' => PmodCompany::LT, 'tenantId' => 'lt'])));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('authorization_document_type_unknown', $result->metadata['reason']);
+        self::assertCount(0, $gateway->documentUploads);
+        self::assertCount(0, $gateway->bankAccountCalls);
+    }
+
+    public function test_progress_law_files_the_authorization_as_ach_authorization_too(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $action  = new AddBankAccountAction($gateway, true);
+
+        $result = $action->handle($this->makeWorkItem($this->request(['company' => PmodCompany::PLAW, 'tenantId' => 'plaw'])));
+
+        self::assertSame('updated', $result->status);
+        self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
+        self::assertSame(['uploadContactDocument', 'addBankAccount'], $gateway->callOrder);
     }
 
     public function test_captures_when_live_updates_disabled(): void
@@ -96,57 +174,62 @@ final class AddBankAccountActionTest extends TestCase
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, false);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $this->validBanking(),
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request()));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertSame('live_draft_updates_disabled', $result->metadata['reason']);
+        self::assertCount(0, $gateway->documentUploads);
         self::assertCount(0, $gateway->bankAccountCalls);
     }
 
-    public function test_captures_when_dry_run(): void
+    public function test_captures_when_dry_run_and_reports_the_authorization_without_its_content(): void
     {
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $this->validBanking(),
-            'dryRun'        => true,
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request(['dryRun' => true])));
 
         self::assertSame('captured_for_manual_review', $result->status);
         self::assertSame('dry_run_only', $result->metadata['reason']);
+        self::assertSame('DPG Amended Payment Schedule(12-14-2026).pdf', $result->metadata['authorization']['file_name']);
+        self::assertSame('29', $result->metadata['authorization']['doc_type']);
+        self::assertSame(strlen('%PDF-1.7 signed authorization'), $result->metadata['authorization']['bytes']);
+        self::assertStringNotContainsString($this->authorization()[0]['content_base64'], (string) json_encode($result->metadata));
+        self::assertCount(0, $gateway->documentUploads);
         self::assertCount(0, $gateway->bankAccountCalls);
     }
 
     // --- Unit: happy path ---
 
-    public function test_calls_gateway_and_returns_updated_on_success(): void
+    public function test_uploads_the_authorization_then_changes_the_bank_account(): void
     {
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
 
-        $result = $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $this->validBanking(),
-        ]));
+        $result = $action->handle($this->makeWorkItem($this->request()));
 
         self::assertSame('updated', $result->status);
+        self::assertSame(['uploadContactDocument', 'addBankAccount'], $gateway->callOrder);
+
+        self::assertCount(1, $gateway->documentUploads);
+        self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
+        self::assertSame('DPG Amended Payment Schedule(12-14-2026).pdf', $gateway->documentUploads[0]['file_name']);
+        self::assertSame($this->authorization()[0]['content_base64'], $gateway->documentUploads[0]['base64_content']);
+
         self::assertCount(1, $gateway->bankAccountCalls);
         self::assertSame('123456789', $gateway->bankAccountCalls[0]['payload']['account_number']);
         self::assertSame('021000021', $gateway->bankAccountCalls[0]['payload']['routing_number']);
         self::assertSame('checking', $gateway->bankAccountCalls[0]['payload']['account_type']);
-        // Note created
+
         self::assertCount(1, $gateway->notes);
         self::assertStringContainsString('Request Status: Successful', $gateway->notes[0]['content']);
+        self::assertStringContainsString('Authorization: Uploaded (DPG Amended Payment Schedule(12-14-2026).pdf)', $gateway->notes[0]['content']);
         self::assertStringContainsString('***6789', $gateway->notes[0]['content']);
         self::assertStringContainsString('***0021', $gateway->notes[0]['content']);
+        self::assertStringNotContainsString($this->authorization()[0]['content_base64'], (string) json_encode($result->metadata));
     }
 
-    public function test_passes_optional_bank_name_and_account_holder(): void
+    public function test_never_sends_bank_name_but_passes_the_account_holder(): void
     {
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
@@ -155,12 +238,10 @@ final class AddBankAccountActionTest extends TestCase
             'account_holder_name' => 'John Doe',
         ]);
 
-        $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $banking,
-        ]));
+        $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
-        self::assertSame('Chase', $gateway->bankAccountCalls[0]['payload']['bank_name']);
+        // Forth derives the bank from the routing number and 404s when bank_name is sent (2026-08-28).
+        self::assertArrayNotHasKey('bank_name', $gateway->bankAccountCalls[0]['payload']);
         self::assertSame('John Doe', $gateway->bankAccountCalls[0]['payload']['account_holder_name']);
     }
 
@@ -170,25 +251,33 @@ final class AddBankAccountActionTest extends TestCase
         $action  = new AddBankAccountAction($gateway, true);
         $banking = array_merge($this->validBanking(), ['name_on_account' => 'Jane Doe']);
 
-        $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $banking,
-        ]));
+        $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 
         self::assertSame('Jane Doe', $gateway->bankAccountCalls[0]['payload']['account_holder_name']);
     }
 
     // --- Edge cases ---
 
+    public function test_a_failed_upload_leaves_the_bank_account_unchanged(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->uploadContactDocumentException = 'Failed to upload contact document';
+        $action  = new AddBankAccountAction($gateway, true);
+
+        $result = $action->handle($this->makeWorkItem($this->request()));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('authorization_upload_failed', $result->metadata['reason']);
+        self::assertSame('Failed to upload contact document', $result->metadata['error']);
+        self::assertCount(0, $gateway->bankAccountCalls);
+    }
+
     public function test_capture_note_does_not_expose_full_account_number(): void
     {
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
 
-        $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $this->validBanking(),
-        ]));
+        $action->handle($this->makeWorkItem($this->request()));
 
         $noteContent = $gateway->notes[0]['content'];
         self::assertStringNotContainsString('123456789', $noteContent);
@@ -204,10 +293,7 @@ final class AddBankAccountActionTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('CRM API 500');
 
-        $action->handle($this->makeWorkItem([
-            'actionType'    => PmodActionType::ADD_BANK_ACCOUNT,
-            'bankingUpdate' => $this->validBanking(),
-        ]));
+        $action->handle($this->makeWorkItem($this->request()));
     }
 
     public function test_action_type_is_add_bank_account(): void

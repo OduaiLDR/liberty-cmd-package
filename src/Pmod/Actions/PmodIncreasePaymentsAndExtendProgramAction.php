@@ -115,7 +115,7 @@ final class PmodIncreasePaymentsAndExtendProgramAction implements PmodActionHand
             }
         }
 
-        $this->gateway->createContactNote($workItem, 'PMOD Increase Payments And Extend Program Request:' . "\n" . 'Request Status: Successful');
+        $this->gateway->createContactNote($workItem, 'PMOD Increase Payments And Extend Program Request:' . "\n" . 'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'));
 
         return new PmodResult(
             status: $errors === [] ? 'updated' : 'partial_update',

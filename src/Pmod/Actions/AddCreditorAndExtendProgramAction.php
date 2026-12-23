@@ -163,8 +163,8 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
         $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
 
         return new PmodResult(
-            status: empty($extensionErrors) ? 'updated' : 'captured_for_manual_review',
-            message: sprintf('Add Creditor and Extend Program: debt created, %d draft(s) added for contact [%s].', count($extensionResults), $workItem->contactId),
+            status:   empty($extensionErrors) ? 'updated' : 'captured_for_manual_review',
+            message:  sprintf('Add Creditor and Extend Program: debt created, %d draft(s) added for contact [%s].', count($extensionResults), $workItem->contactId),
             metadata: [
                 'action_type'      => $workItem->actionType->value,
                 'contact_id'       => $workItem->contactId,
@@ -176,7 +176,7 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
                 // without them a run cannot be audited or undone - cleanup after
                 // the first live test meant hunting for drafts by memo text.
                 'draft_ids'        => array_values(array_filter(array_map(
-                    static fn(array $r): ?string => self::extractDraftId($r),
+                    static fn (array $r): ?string => self::extractDraftId($r),
                     $extensionResults,
                 ))),
                 'extension_errors' => $extensionErrors,
@@ -221,8 +221,8 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
         ]));
 
         return new PmodResult(
-            status: 'captured_for_manual_review',
-            message: $message,
+            status:   'captured_for_manual_review',
+            message:  $message,
             metadata: [...$metadata, 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
         );
     }

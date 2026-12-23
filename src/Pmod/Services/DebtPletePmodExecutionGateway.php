@@ -236,7 +236,7 @@ final class DebtPletePmodExecutionGateway implements PmodExecutionGateway
         throw new \RuntimeException('Bank account updates require the DocuSign banking pipeline.');
     }
 
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array
     {
         throw new \RuntimeException('Contact document upload is not implemented in the DebtPlete PMOD gateway.');
     }

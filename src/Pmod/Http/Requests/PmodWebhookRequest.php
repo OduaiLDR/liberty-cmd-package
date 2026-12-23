@@ -81,6 +81,9 @@ final class PmodWebhookRequest extends FormRequest
             'extend_months' => ['nullable', 'integer', 'min:1', 'max:120'],
             'frequency' => ['nullable', 'string'],
             'void_settlements' => ['nullable', 'boolean'],
+            // Signed bank authorization files. The portal nests them in banking_update (kept by the
+            // array rule below); a top-level list must be declared here or validated() drops it.
+            'attachments' => ['nullable', 'array'],
             'banking_update' => ['nullable', 'array'],
             'banking' => ['nullable', 'array'],
             'bank_account' => ['nullable', 'array'],
@@ -260,6 +263,7 @@ final class PmodWebhookRequest extends FormRequest
             'requested_by',
             'requestedBy',
             'portal_user',
+            'attachments',
             'banking_update',
             'banking',
             'bank_account',

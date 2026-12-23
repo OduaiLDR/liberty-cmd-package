@@ -94,7 +94,7 @@ final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
         
         $noteLines = [
             'Increase All Future Payments Request:',
-            'Request Status: Successful',
+            'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'),
             'Name: ' . ($workItem->normalizedPayload['name'] ?? 'Test Client'),
             'Customer Id: ' . $workItem->contactId,
             'Action: Increase All Future Payments',

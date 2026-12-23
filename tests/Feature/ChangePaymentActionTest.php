@@ -166,7 +166,7 @@ final class ChangePaymentGatewayFake implements PmodExecutionGateway
         return ['bank_account_id' => 'fake-bank', 'payload' => $payload];
     }
 
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array
     {
         return ['file_name' => $fileName, 'description' => $description];
     }

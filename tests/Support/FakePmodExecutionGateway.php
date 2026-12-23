@@ -78,6 +78,16 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
     /** @var list<array<string, mixed>> */
     public array $debtCalls = [];
 
+    /** @var list<array<string, mixed>> */
+    public array $documentUploads = [];
+
+    /**
+     * Gateway calls in the order they were made, e.g. ['uploadContactDocument', 'addBankAccount'].
+     * @var list<string>
+     */
+    public array $callOrder = [];
+
+    public ?string $uploadContactDocumentException = null;
     public ?string $addBankAccountException = null;
     public ?string $createDebtException     = null;
     public ?string $cancelDebtException     = null;
@@ -203,6 +213,7 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
     public function addBankAccount(PmodWorkItem $workItem, array $payload): array
     {
         $this->bankAccountCalls[] = ['work_item' => $workItem, 'payload' => $payload];
+        $this->callOrder[] = 'addBankAccount';
 
         if ($this->addBankAccountException !== null) {
             throw new RuntimeException($this->addBankAccountException);
@@ -211,9 +222,22 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
         return ['bank_account_id' => 'bank-' . count($this->bankAccountCalls), 'status' => 'created', 'payload' => $payload];
     }
 
-    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description): array
+    public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array
     {
-        return ['file_name' => $fileName, 'description' => $description, 'status' => 'uploaded'];
+        $this->documentUploads[] = [
+            'work_item'      => $workItem,
+            'base64_content' => $base64Content,
+            'file_name'      => $fileName,
+            'description'    => $description,
+            'doc_type'       => $docType,
+        ];
+        $this->callOrder[] = 'uploadContactDocument';
+
+        if ($this->uploadContactDocumentException !== null) {
+            throw new RuntimeException($this->uploadContactDocumentException);
+        }
+
+        return ['document_id' => 'doc-' . count($this->documentUploads), 'status' => 'uploaded'];
     }
 
     public function createDebt(PmodWorkItem $workItem, array $payload): array
