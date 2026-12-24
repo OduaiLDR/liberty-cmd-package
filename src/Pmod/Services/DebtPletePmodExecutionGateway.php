@@ -241,6 +241,16 @@ final class DebtPletePmodExecutionGateway implements PmodExecutionGateway
         throw new \RuntimeException('Contact document upload is not implemented in the DebtPlete PMOD gateway.');
     }
 
+    public function getGatewayHold(PmodWorkItem $workItem): array
+    {
+        throw new \RuntimeException('Gateway holds are not implemented in the DebtPlete PMOD gateway.');
+    }
+
+    public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array
+    {
+        throw new \RuntimeException('Gateway holds are not implemented in the DebtPlete PMOD gateway.');
+    }
+
     public function createDebt(PmodWorkItem $workItem, array $payload): array
     {
         throw new \RuntimeException('Creditor PMOD actions are not ready for automation.');

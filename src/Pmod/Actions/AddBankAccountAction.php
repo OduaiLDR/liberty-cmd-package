@@ -25,6 +25,22 @@ final class AddBankAccountAction implements PmodActionHandler
         'PLAW' => '29',
     ];
 
+    /**
+     * The holds that a new bank account with a signed authorization can clear. Any other hold (returned
+     * payments, account closure, cancelled...) has a different cause, so it is left for a person.
+     */
+    private const BANK_HOLD_REASONS = [
+        'Banking Information Changed',
+        'Invalid Bank Account',
+        'Authorization Invalid',
+        'Authorization Not Complete',
+        'Authorization Not Received',
+        'Authorization Not Signed',
+    ];
+
+    /** The legacy bot's words to Forth. */
+    private const HOLD_RELEASE_NOTES = 'Updated authorization uploaded for your review, please release hold. Thank you.';
+
     public function __construct(
         private readonly PmodExecutionGateway $gateway,
         private readonly bool $allowLiveDraftUpdates = false,
@@ -114,6 +130,8 @@ final class AddBankAccountAction implements PmodActionHandler
             'account_holder_name' => $bankingUpdate['account_holder_name'] ?? $bankingUpdate['name_on_account'] ?? null,
         ]);
 
+        $hold = $this->releaseHold($workItem);
+
         $noteLines = [
             'Add Bank Account Request:',
             'Request Status: Successful',
@@ -124,6 +142,7 @@ final class AddBankAccountAction implements PmodActionHandler
             'Routing Number: ***' . substr((string) $bankingUpdate['routing_number'], -4),
             'Account Number: ***' . substr((string) $bankingUpdate['account_number'], -4),
             'Authorization: Uploaded (' . $authorization['file_name'] . ')',
+            'Gateway Hold: ' . $hold['note'],
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
@@ -139,8 +158,39 @@ final class AddBankAccountAction implements PmodActionHandler
                 'authorization'        => $this->describe($authorization) + ['doc_type' => $docType],
                 'authorization_upload' => $upload,
                 'bank_account_result'  => $result,
+                'gateway_hold'         => $hold,
             ],
         );
+    }
+
+    /**
+     * Asks Forth to release the hold, as the legacy bot did after a bank change. The bank account is
+     * already changed by now, so a problem here goes in the note instead of failing the request.
+     *
+     * @return array{result: string, reason: ?string, note: string}
+     */
+    private function releaseHold(PmodWorkItem $workItem): array
+    {
+        $reason = null;
+
+        try {
+            $hold = $this->gateway->getGatewayHold($workItem);
+            if (!$hold['on_hold']) {
+                return ['result' => 'not_on_hold', 'reason' => null, 'note' => 'None'];
+            }
+
+            $reason = $hold['reason'];
+            if (!in_array($reason, self::BANK_HOLD_REASONS, true)) {
+                return ['result' => 'needs_review', 'reason' => $reason, 'note' => ($reason ?: 'Unknown reason') . '. Release not requested, please review.'];
+            }
+
+            $this->gateway->requestHoldRelease($workItem, self::HOLD_RELEASE_NOTES);
+
+            return ['result' => 'release_requested', 'reason' => $reason, 'note' => $reason . '. Release requested.'];
+        } catch (Throwable) {
+            // The gateway logged the cause.
+            return ['result' => 'failed', 'reason' => $reason, 'note' => 'Release could not be requested, please check the hold in Forth.'];
+        }
     }
 
     /**
