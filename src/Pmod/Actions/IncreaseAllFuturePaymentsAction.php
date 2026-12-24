@@ -9,6 +9,7 @@ use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Cmd\Reports\Pmod\Support\PmodBusinessDateResolver;
 use Cmd\Reports\Pmod\Support\PmodTransactionMatcher;
 
 final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
@@ -56,18 +57,31 @@ final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
             );
         }
 
+        // Payments due within two days are already at the bank, so they keep their amount (legacy rule).
+        $cutoff = PmodBusinessDateResolver::draftModificationCutoff();
+        $targetDrafts = array_values(array_filter($futureDrafts, static fn (array $tx): bool => trim((string) ($tx['process_date'] ?? '')) > $cutoff));
+        $skippedInFlight = count($futureDrafts) - count($targetDrafts);
+
+        if ($targetDrafts === []) {
+            return $this->captureForManualReview(
+                $workItem,
+                'Increase All Future Payments only found payments due within two days, which are already at the bank.',
+                ['reason' => 'drafts_already_in_flight', 'new_amount' => $newAmount, 'drafts_skipped_in_flight' => $skippedInFlight],
+            );
+        }
+
         if (!$this->allowLiveDraftUpdates || $workItem->dryRun) {
             return $this->captureForManualReview(
                 $workItem,
-                sprintf('Increase All Future Payments found %d future draft(s) but live updates are disabled.', count($futureDrafts)),
-                ['reason' => $workItem->dryRun ? 'dry_run_only' : 'live_draft_updates_disabled', 'new_amount' => $newAmount, 'draft_count' => count($futureDrafts)],
+                sprintf('Increase All Future Payments found %d future draft(s) but live updates are disabled.', count($targetDrafts)),
+                ['reason' => $workItem->dryRun ? 'dry_run_only' : 'live_draft_updates_disabled', 'new_amount' => $newAmount, 'draft_count' => count($targetDrafts)],
             );
         }
 
         $updateResults = [];
         $errors        = [];
 
-        foreach ($futureDrafts as $idx => $draft) {
+        foreach ($targetDrafts as $idx => $draft) {
             $draftId = PmodTransactionMatcher::extractAuthoritativeDraftId($draft);
             if ($draftId === null) {
                 $errors[] = ['index' => $idx, 'reason' => 'missing_draft_id'];
@@ -88,9 +102,9 @@ final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
         }
 
         // Calculate estimated graduation date based on last draft
-        $lastDraft = end($futureDrafts);
+        $lastDraft = end($targetDrafts);
         $estimatedGradDate = $lastDraft['process_date'] ?? null;
-        $effectiveDate = $futureDrafts[0]['process_date'] ?? null;
+        $effectiveDate = $targetDrafts[0]['process_date'] ?? null;
         
         $noteLines = [
             'Increase All Future Payments Request:',
@@ -108,6 +122,10 @@ final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
             $noteLines[] = 'Effective Next Payment Date: ' . date('m/d/Y', strtotime($effectiveDate));
         }
         
+        if ($skippedInFlight > 0) {
+            $noteLines[] = 'Not Changed (due within two days): ' . $skippedInFlight;
+        }
+
         $noteLines[] = 'User: ' . ($workItem->requestedBy ?? 'Client');
         $noteLines[] = 'Device: ' . ($workItem->normalizedPayload['device'] ?? 'mobile');
         
@@ -115,8 +133,8 @@ final class IncreaseAllFuturePaymentsAction implements PmodActionHandler
 
         return new PmodResult(
             status: !empty($errors) ? 'partial_update' : 'updated',
-            message: sprintf('Increase All Future Payments updated %d of %d draft(s) for contact [%s].', count($updateResults), count($futureDrafts), $workItem->contactId),
-            metadata: ['action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId, 'new_amount' => $newAmount, 'drafts_updated' => count($updateResults), 'update_results' => $updateResults, 'errors' => $errors],
+            message: sprintf('Increase All Future Payments updated %d of %d draft(s) for contact [%s].', count($updateResults), count($targetDrafts), $workItem->contactId),
+            metadata: ['action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId, 'new_amount' => $newAmount, 'drafts_updated' => count($updateResults), 'drafts_skipped_in_flight' => $skippedInFlight, 'update_results' => $updateResults, 'errors' => $errors],
         );
     }
 

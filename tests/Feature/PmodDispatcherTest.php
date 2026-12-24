@@ -159,6 +159,11 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
         return [];
     }
 
+    public function resumeContact(string $tenantId, string $contactId, bool $dryRun = false): array
+    {
+        return ['result' => 'not_paused', 'paused' => false, 'status' => 409, 'message' => ''];
+    }
+
     public function createDebt(PmodWorkItem $workItem, array $payload): array
     {
         return ['debt_id' => 'fake-debt', 'payload' => $payload];

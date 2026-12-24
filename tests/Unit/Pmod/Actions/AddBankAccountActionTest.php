@@ -166,7 +166,7 @@ final class AddBankAccountActionTest extends TestCase
 
         self::assertSame('updated', $result->status);
         self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
-        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold'], $gateway->callOrder);
+        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold', 'resumeContact'], $gateway->callOrder);
     }
 
     public function test_captures_when_live_updates_disabled(): void
@@ -209,7 +209,7 @@ final class AddBankAccountActionTest extends TestCase
         $result = $action->handle($this->makeWorkItem($this->request()));
 
         self::assertSame('updated', $result->status);
-        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold'], $gateway->callOrder);
+        self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold', 'resumeContact'], $gateway->callOrder);
 
         self::assertCount(1, $gateway->documentUploads);
         self::assertSame('29', $gateway->documentUploads[0]['doc_type']);
@@ -266,7 +266,7 @@ final class AddBankAccountActionTest extends TestCase
 
             $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
 
-            self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold', 'requestHoldRelease'], $gateway->callOrder);
+            self::assertSame(['uploadContactDocument', 'addBankAccount', 'getGatewayHold', 'requestHoldRelease', 'resumeContact'], $gateway->callOrder);
             self::assertSame(['Updated authorization uploaded for your review, please release hold. Thank you.'], $gateway->holdReleaseNotes);
             self::assertSame('release_requested', $result->metadata['gateway_hold']['result']);
             self::assertStringContainsString("Gateway Hold: {$reason}. Release requested.", $gateway->notes[0]['content']);
@@ -313,6 +313,48 @@ final class AddBankAccountActionTest extends TestCase
             self::assertCount(1, $gateway->bankAccountCalls);
             self::assertStringContainsString('Release could not be requested, please check the hold in Forth.', $gateway->notes[0]['content']);
         }
+    }
+
+    // --- Resuming paused payments ---
+
+    public function test_resumes_paused_payments_after_the_change(): void
+    {
+        foreach (['resumed' => 'Payments: Resumed', 'not_paused' => 'Payments: Were not paused'] as $answer => $note) {
+            $gateway = new FakePmodExecutionGateway();
+            $gateway->resumeResult = $answer;
+
+            $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+            self::assertSame($answer, $result->metadata['resume_payments']['result']);
+            self::assertStringContainsString($note, $gateway->notes[0]['content']);
+        }
+    }
+
+    public function test_leaves_payments_paused_while_the_hold_needs_a_person(): void
+    {
+        foreach (['Client Requests Account Closure' => null, 'Banking Information Changed' => 'Forth is down'] as $reason => $releaseError) {
+            $gateway = new FakePmodExecutionGateway();
+            $gateway->gatewayHold = ['on_hold' => true, 'reason' => $reason];
+            $gateway->requestHoldReleaseException = $releaseError;
+
+            $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+            self::assertNotContains('resumeContact', $gateway->callOrder);
+            self::assertSame('skipped', $result->metadata['resume_payments']['result']);
+            self::assertStringContainsString('Payments: Not resumed, please check the hold first.', $gateway->notes[0]['content']);
+        }
+    }
+
+    public function test_a_resume_problem_never_fails_the_finished_bank_change(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->resumeContactException = 'Forth is down';
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+        self::assertSame('updated', $result->status);
+        self::assertSame('failed', $result->metadata['resume_payments']['result']);
+        self::assertStringContainsString('Payments: Could not be resumed, please check in Forth.', $gateway->notes[0]['content']);
     }
 
     // --- Edge cases ---

@@ -142,4 +142,26 @@ final class PmodIncreasePaymentsAndExtendProgramActionTest extends TestCase
         self::assertSame('425.00', $gateway->draftCreations[0]['payload']['amount']);
         self::assertSame('425.00', $gateway->draftCreations[1]['payload']['amount']);
     }
+
+    public function test_payments_due_within_two_days_keep_their_amount_and_the_extension_still_happens(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->transactions = [
+            ['draft_id' => 'today', 'type' => 'D', 'process_date' => date('Y-m-d'), 'amount' => '300.00'],
+            ['draft_id' => 'two-days', 'type' => 'D', 'process_date' => date('Y-m-d', strtotime('+2 days')), 'amount' => '300.00'],
+            ['draft_id' => 'three-days', 'type' => 'D', 'process_date' => date('Y-m-d', strtotime('+3 days')), 'amount' => '300.00'],
+        ];
+
+        $result = (new PmodIncreasePaymentsAndExtendProgramAction($gateway, allowLiveDraftUpdates: true))->handle($this->makeWorkItem([
+            'actionType' => PmodActionType::PMOD_INCREASE_PAYMENTS_AND_EXTEND_PROGRAM,
+            'increaseAmount' => '500.00',
+            'paymentChange' => ['extend_months' => 1],
+        ]));
+
+        self::assertSame('updated', $result->status);
+        self::assertSame(['three-days'], array_column($gateway->draftUpdates, 'draft_id'));
+        self::assertCount(1, $gateway->draftCreations);
+        self::assertSame(2, $result->metadata['drafts_skipped_in_flight']);
+        self::assertStringContainsString('Not Changed (due within two days): 2', $gateway->notes[0]['content']);
+    }
 }
