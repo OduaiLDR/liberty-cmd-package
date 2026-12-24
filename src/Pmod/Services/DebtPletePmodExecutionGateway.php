@@ -251,6 +251,11 @@ final class DebtPletePmodExecutionGateway implements PmodExecutionGateway
         throw new \RuntimeException('Gateway holds are not implemented in the DebtPlete PMOD gateway.');
     }
 
+    public function resumeContact(string $tenantId, string $contactId, bool $dryRun = false): array
+    {
+        throw new \RuntimeException('Resuming payments is not implemented in the DebtPlete PMOD gateway.');
+    }
+
     public function createDebt(PmodWorkItem $workItem, array $payload): array
     {
         throw new \RuntimeException('Creditor PMOD actions are not ready for automation.');

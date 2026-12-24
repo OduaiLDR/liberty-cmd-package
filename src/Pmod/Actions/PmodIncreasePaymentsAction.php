@@ -9,6 +9,7 @@ use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Cmd\Reports\Pmod\Support\PmodBusinessDateResolver;
 use Cmd\Reports\Pmod\Support\PmodTransactionMatcher;
 
 final class PmodIncreasePaymentsAction implements PmodActionHandler
@@ -39,17 +40,29 @@ final class PmodIncreasePaymentsAction implements PmodActionHandler
         }
 
         $futureDrafts = $this->futureDrafts($this->gateway->getContactTransactions($workItem));
-        $targetDrafts = array_values(array_filter($futureDrafts, static function (array $draft) use ($startDate, $endDate): bool {
+        $inRange = array_values(array_filter($futureDrafts, static function (array $draft) use ($startDate, $endDate): bool {
             $date = trim((string) ($draft['process_date'] ?? ''));
 
             return ($startDate === null || $date >= $startDate)
                 && ($endDate === null || $date <= $endDate);
         }));
 
-        if ($targetDrafts === []) {
+        if ($inRange === []) {
             return $this->capture($workItem, 'PMOD Increase Payments found no drafts in the requested range.', [
                 'reason' => 'no_drafts_in_range',
                 'future_draft_count' => count($futureDrafts),
+            ]);
+        }
+
+        // Payments due within two days are already at the bank, so they keep their amount (legacy rule).
+        $cutoff = PmodBusinessDateResolver::draftModificationCutoff();
+        $targetDrafts = array_values(array_filter($inRange, static fn (array $draft): bool => trim((string) ($draft['process_date'] ?? '')) > $cutoff));
+        $skippedInFlight = count($inRange) - count($targetDrafts);
+
+        if ($targetDrafts === []) {
+            return $this->capture($workItem, 'PMOD Increase Payments only found payments due within two days, which are already at the bank.', [
+                'reason' => 'drafts_already_in_flight',
+                'drafts_skipped_in_flight' => $skippedInFlight,
             ]);
         }
 
@@ -91,6 +104,7 @@ final class PmodIncreasePaymentsAction implements PmodActionHandler
             'Customer Id: ' . $workItem->contactId,
             'New Payment Amount: $' . number_format((float) $newAmount, 2),
             'Drafts Updated: ' . count($updates),
+            ...($skippedInFlight > 0 ? ['Not Changed (due within two days): ' . $skippedInFlight] : []),
             'User: ' . ($workItem->requestedBy ?: 'Client'),
         ]));
 
@@ -101,6 +115,7 @@ final class PmodIncreasePaymentsAction implements PmodActionHandler
                 'action_type' => $workItem->actionType->value,
                 'contact_id' => $workItem->contactId,
                 'drafts_updated' => count($updates),
+                'drafts_skipped_in_flight' => $skippedInFlight,
                 'update_results' => $updates,
                 'errors' => $errors,
             ],

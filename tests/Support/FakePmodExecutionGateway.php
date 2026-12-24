@@ -96,6 +96,10 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
     /** @var list<string> */
     public array $holdReleaseNotes = [];
 
+    /** What resumeContact() answers: 'resumed' or 'not_paused'. */
+    public string $resumeResult = 'not_paused';
+
+    public ?string $resumeContactException = null;
     public ?string $getGatewayHoldException = null;
     public ?string $requestHoldReleaseException = null;
     public ?string $uploadContactDocumentException = null;
@@ -277,6 +281,17 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
         $this->holdReleaseNotes[] = $notes;
 
         return [];
+    }
+
+    public function resumeContact(string $tenantId, string $contactId, bool $dryRun = false): array
+    {
+        $this->callOrder[] = 'resumeContact';
+
+        if ($this->resumeContactException !== null) {
+            throw new RuntimeException($this->resumeContactException);
+        }
+
+        return ['result' => $this->resumeResult, 'paused' => false, 'status' => 200, 'message' => ''];
     }
 
     public function createDebt(PmodWorkItem $workItem, array $payload): array

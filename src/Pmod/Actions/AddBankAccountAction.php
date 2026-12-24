@@ -131,6 +131,7 @@ final class AddBankAccountAction implements PmodActionHandler
         ]);
 
         $hold = $this->releaseHold($workItem);
+        $resume = $this->resumePayments($workItem, $hold['result']);
 
         $noteLines = [
             'Add Bank Account Request:',
@@ -143,6 +144,7 @@ final class AddBankAccountAction implements PmodActionHandler
             'Account Number: ***' . substr((string) $bankingUpdate['account_number'], -4),
             'Authorization: Uploaded (' . $authorization['file_name'] . ')',
             'Gateway Hold: ' . $hold['note'],
+            'Payments: ' . $resume['note'],
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
@@ -159,6 +161,7 @@ final class AddBankAccountAction implements PmodActionHandler
                 'authorization_upload' => $upload,
                 'bank_account_result'  => $result,
                 'gateway_hold'         => $hold,
+                'resume_payments'      => $resume,
             ],
         );
     }
@@ -191,6 +194,28 @@ final class AddBankAccountAction implements PmodActionHandler
             // The gateway logged the cause.
             return ['result' => 'failed', 'reason' => $reason, 'note' => 'Release could not be requested, please check the hold in Forth.'];
         }
+    }
+
+    /**
+     * Resumes the client's payments if they are paused, as the legacy bot did. A hold that still needs a
+     * person comes first, so the payments stay paused until someone has looked at it.
+     *
+     * @return array{result: string, note: string}
+     */
+    private function resumePayments(PmodWorkItem $workItem, string $holdResult): array
+    {
+        if (!in_array($holdResult, ['not_on_hold', 'release_requested'], true)) {
+            return ['result' => 'skipped', 'note' => 'Not resumed, please check the hold first.'];
+        }
+
+        try {
+            $result = $this->gateway->resumeContact($workItem->tenantId, $workItem->contactId)['result'];
+        } catch (Throwable) {
+            // The gateway logged the cause.
+            return ['result' => 'failed', 'note' => 'Could not be resumed, please check in Forth.'];
+        }
+
+        return ['result' => $result, 'note' => $result === 'resumed' ? 'Resumed' : 'Were not paused'];
     }
 
     /**

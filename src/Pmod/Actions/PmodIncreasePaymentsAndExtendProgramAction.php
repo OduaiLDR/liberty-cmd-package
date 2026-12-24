@@ -56,12 +56,17 @@ final class PmodIncreasePaymentsAndExtendProgramAction implements PmodActionHand
         // extension has to anchor on the true last draft, not the last one inside
         // the increase range, or the new drafts land in the wrong place. Only the
         // UPDATE loop below is bounded.
-        $targetDrafts = array_values(array_filter($futureDrafts, static function (array $draft) use ($startDate, $endDate): bool {
+        $inRange = array_values(array_filter($futureDrafts, static function (array $draft) use ($startDate, $endDate): bool {
             $date = trim((string) ($draft['process_date'] ?? ''));
 
             return ($startDate === null || $date >= $startDate)
                 && ($endDate === null || $date <= $endDate);
         }));
+
+        // Payments due within two days are already at the bank, so they keep their amount (legacy rule).
+        $cutoff = PmodBusinessDateResolver::draftModificationCutoff();
+        $targetDrafts = array_values(array_filter($inRange, static fn (array $draft): bool => trim((string) ($draft['process_date'] ?? '')) > $cutoff));
+        $skippedInFlight = count($inRange) - count($targetDrafts);
 
         if ($extensionDates === []) {
             return $this->capture($workItem, 'PMOD Increase And Extend could not resolve extension start.', ['reason' => 'cannot_resolve_extension_start']);
@@ -115,7 +120,8 @@ final class PmodIncreasePaymentsAndExtendProgramAction implements PmodActionHand
             }
         }
 
-        $this->gateway->createContactNote($workItem, 'PMOD Increase Payments And Extend Program Request:' . "\n" . 'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors'));
+        $this->gateway->createContactNote($workItem, 'PMOD Increase Payments And Extend Program Request:' . "\n" . 'Request Status: ' . ($errors === [] ? 'Successful' : 'Partial — see errors')
+            . ($skippedInFlight > 0 ? "\nNot Changed (due within two days): {$skippedInFlight}" : ''));
 
         return new PmodResult(
             status: $errors === [] ? 'updated' : 'partial_update',
@@ -124,6 +130,7 @@ final class PmodIncreasePaymentsAndExtendProgramAction implements PmodActionHand
                 'action_type' => $workItem->actionType->value,
                 'contact_id' => $workItem->contactId,
                 'drafts_updated' => count($updates),
+                'drafts_skipped_in_flight' => $skippedInFlight,
                 'drafts_created' => count($creates),
                 'update_results' => $updates,
                 'create_results' => $creates,

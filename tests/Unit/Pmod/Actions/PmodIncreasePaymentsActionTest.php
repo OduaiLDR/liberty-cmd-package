@@ -180,4 +180,39 @@ final class PmodIncreasePaymentsActionTest extends TestCase
         self::assertSame('dry_run_only', $result->metadata['reason']);
         self::assertCount(0, $gateway->draftUpdates);
     }
+
+    public function test_payments_due_within_two_days_keep_their_amount(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->transactions = [
+            ['draft_id' => 'today', 'type' => 'D', 'process_date' => date('Y-m-d'), 'amount' => '300.00'],
+            ['draft_id' => 'two-days', 'type' => 'D', 'process_date' => date('Y-m-d', strtotime('+2 days')), 'amount' => '300.00'],
+            ['draft_id' => 'three-days', 'type' => 'D', 'process_date' => date('Y-m-d', strtotime('+3 days')), 'amount' => '300.00'],
+        ];
+
+        $result = (new PmodIncreasePaymentsAction($gateway, allowLiveDraftUpdates: true))->handle($this->makeWorkItem([
+            'actionType' => PmodActionType::PMOD_INCREASE_PAYMENTS,
+            'increaseAmount' => '500.00',
+        ]));
+
+        self::assertSame('updated', $result->status);
+        self::assertSame(['three-days'], array_column($gateway->draftUpdates, 'draft_id'));
+        self::assertSame(2, $result->metadata['drafts_skipped_in_flight']);
+        self::assertStringContainsString('Not Changed (due within two days): 2', $gateway->notes[0]['content']);
+    }
+
+    public function test_it_captures_when_every_payment_is_due_within_two_days(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->transactions = [['draft_id' => 'tomorrow', 'type' => 'D', 'process_date' => date('Y-m-d', strtotime('+1 days')), 'amount' => '300.00']];
+
+        $result = (new PmodIncreasePaymentsAction($gateway, allowLiveDraftUpdates: true))->handle($this->makeWorkItem([
+            'actionType' => PmodActionType::PMOD_INCREASE_PAYMENTS,
+            'increaseAmount' => '500.00',
+        ]));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('drafts_already_in_flight', $result->metadata['reason']);
+        self::assertCount(0, $gateway->draftUpdates);
+    }
 }

@@ -66,6 +66,12 @@ interface PmodExecutionGateway
      */
     public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array;
 
+    /**
+     * Resumes a client whose payments are paused. A client who isn't paused is not an error ('not_paused').
+     * @return array{result: string, paused: bool|null, status: int, message: string}
+     */
+    public function resumeContact(string $tenantId, string $contactId, bool $dryRun = false): array;
+
     /** @param array<string, mixed> $payload @return array<string, mixed> */
     public function createDebt(PmodWorkItem $workItem, array $payload): array;
 
