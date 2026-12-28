@@ -18,9 +18,9 @@ API, or the separate outbound `ProcessSettlementAuthorization` routine.
 - Compare the day the email arrived (Pacific) with the offer's Valid Until and Start Date. After either
   one, the offer becomes **Accepted out of timestamp** and the team finishes it. An offer with a missing
   date is skipped.
-- Otherwise payment types `15`, `16`, `132` become **Accepted**; every other valid payment type becomes
-  **Client complete/ P-Creditor**. Forth's API doesn't return the payment type, so it is read from
-  Snowflake (`SETTLEMENT_OFFERS.JSON`, `pay_type`).
+- Otherwise the offer becomes **Accepted**, whatever its payment type. The VBA sent types other than `15`, `16`
+  and `132` to **Client complete/ P-Creditor**, but the team no longer uses that status (7 of about 27,000 offers
+  between September and December 2026).
 - Do this only for companies listed in `SETTLEMENT_APPROVAL_EMAIL_APPROVE`. Approvals for any other
   company are skipped, and the team is emailed to finish them by hand.
 - Update the status, verify it by reading the offer back, and add the same authorization-note text.
@@ -44,7 +44,7 @@ The VBA's unreachable Offer Expired notification is not reproduced.
 
 ## Safe defaults and preview
 
-The default is preview. It can read mailbox messages, Forth offers, Snowflake and existing `TblAPIKeys`, but
+The default is preview. It can read mailbox messages, Forth offers and existing `TblAPIKeys`, but
 does not write processing rows, update CRM, send email, mark messages read or move them.
 Preview evaluates the offer and reports an intended status label, even for a company where automatic
 approval is off. It does not validate the status
@@ -74,7 +74,7 @@ Last 4 Account Number: 0012
 Example `offer.json`:
 
 ```json
-{"id":"456","contact_id":"123","offer_status":"2075","offer_valid_date":"2099-12-31","json":{"start_date":"12/31/2099","pay_type":"15"}}
+{"id":"456","contact_id":"123","offer_status":"2075","offer_valid_date":"2099-12-31","json":{"start_date":"12/31/2099"}}
 ```
 
 Saved-file input is rejected in live mode. `--company=all` covers both email routes; `--limit`
@@ -110,7 +110,7 @@ grep 'RUN_ID_FROM_OUTPUT' storage/logs/laravel.log
 ```
 
 Events include page requests/results, filtered-message reasons, offer status versus required
-status, payment type and target, ledger reuse/review, status verification, note creation,
+status and target, ledger reuse/review, status verification, note creation,
 notification acceptance, mark-read and Archive results. A provider accepting a notification does
 not prove delivery. Each event carries the run ID, mode and elapsed milliseconds. Message events
 use a hashed `message_ref` plus validated company/settlement ID, so repeated emails for the same

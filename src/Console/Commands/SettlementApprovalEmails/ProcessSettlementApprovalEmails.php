@@ -262,11 +262,7 @@ class ProcessSettlementApprovalEmails extends Command
             $data = $this->sql()->querySqlServer('SELECT API_Key FROM TblAPIKeys WHERE Category = ?', [$brand]);
             if (!($data['success'] ?? false) || count($data['data'] ?? []) !== 1) throw new RuntimeException('A unique Forth API key is required for ' . $brand . '.');
             return (string) $data['data'][0]['API_Key'];
-        }, $settings, function (string $brand, string $settlementId): ?int {
-            $rows = $this->snowflake($brand)->queryReadOnly('SELECT JSON FROM SETTLEMENT_OFFERS WHERE ID = ' . (int) $settlementId)['data'] ?? [];
-            $type = json_decode((string) ($rows[0]['JSON'] ?? ''), true)['pay_type'] ?? null;
-            return is_numeric($type) ? (int) $type : null;
-        });
+        }, $settings);
         return $live
             ? new ApprovalProcessor($crm, new DatabaseApprovalLedger(DB::connection()), new ReportApprovalNotifier($this->sql(), new EmailSenderService()), $this->approveFor())
             : new ApprovalProcessor($crm);
@@ -278,8 +274,6 @@ class ProcessSettlementApprovalEmails extends Command
         $wanted = array_map(static fn (string $c): string => strtoupper(trim($c)), explode(',', (string) env('SETTLEMENT_APPROVAL_EMAIL_APPROVE', '')));
         return array_values(array_intersect(['LDR', 'PLAW'], $wanted));
     }
-
-    protected function snowflake(string $brand): DBConnector { return DBConnector::fromEnvironment(strtolower($brand)); }
 
     protected function sql(): DBConnector
     {

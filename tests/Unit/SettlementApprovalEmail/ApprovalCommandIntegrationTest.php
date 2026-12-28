@@ -68,17 +68,15 @@ final class ApprovalCommandIntegrationTest extends TestCase
     public static function approvalBranches(): array
     {
         return [
-            'LDR accepted' => ['LDR', 15, '7'],
-            'LDR creditor completion' => ['LDR', 21, '99'],
-            'Progress accepted' => ['PLAW', 132, '17'],
-            'Progress creditor completion' => ['PLAW', 20, '199'],
+            'LDR' => ['LDR', '7'],
+            'Progress Law' => ['PLAW', '17'],
         ];
     }
 
     #[DataProvider('approvalBranches')]
-    public function test_dispatch_updates_notes_notifies_and_archives_with_real_adapters(string $company, int $paymentType, string $target): void
+    public function test_dispatch_updates_notes_notifies_and_archives_with_real_adapters(string $company, string $target): void
     {
-        $transport = new ApprovalIntegrationTransport($company, $paymentType);
+        $transport = new ApprovalIntegrationTransport($company);
         [$command, $sql] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, $company);
 
@@ -128,26 +126,24 @@ final class ApprovalCommandIntegrationTest extends TestCase
     }
 
     #[DataProvider('approvalBranches')]
-    public function test_preview_reads_nested_forth_status_without_side_effects(string $company, int $paymentType, string $target): void
+    public function test_preview_reads_nested_forth_status_without_side_effects(string $company, string $target): void
     {
-        $transport = new ApprovalIntegrationTransport($company, $paymentType);
+        $transport = new ApprovalIntegrationTransport($company);
         [$command, $sql] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, $company, live: false);
 
         self::assertSame(0, $exit, $output);
-        $label = in_array($paymentType, [15, 16, 132], true) ? 'Accepted' : 'Client complete/ P-Creditor';
-        self::assertStringContainsString('would_approve -> ' . $label, $output);
+        self::assertStringContainsString('would_approve -> Accepted', $output);
         self::assertSame([], $transport->effects);
         self::assertSame([], $sql->queries);
         self::assertSame(0, $this->database->getConnection()->table(DatabaseApprovalLedger::TABLE)->count());
         self::assertFalse($transport->archived);
     }
 
-    public function test_preview_skips_nested_ineligible_status_without_reading_payment_details(): void
+    public function test_preview_skips_nested_ineligible_status(): void
     {
-        $transport = new ApprovalIntegrationTransport('LDR', 15);
+        $transport = new ApprovalIntegrationTransport('LDR');
         $transport->status = '2088';
-        $transport->omitPaymentType = true;
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'LDR', live: false);
 
@@ -165,7 +161,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_plaw_preview_reaches_the_next_page_after_fifty_ldr_messages(): void
     {
-        $transport = new ApprovalIntegrationTransport('PLAW', 132);
+        $transport = new ApprovalIntegrationTransport('PLAW');
         // Path captured on the target CMD Runner; query values are synthetic.
         $transport->approvalNextLink = "https://graph.microsoft.com/v1.0/users/automation@libertydebtrelief.com/mailFolders('inbox')/messages"
             . '?%24select=id%2CinternetMessageId%2Csubject%2Csender%2Cfrom&%24top=50&%24filter=startswith%28subject%2C%27Settlement%20Approval%20Data%3A%27%29&%24skip=50';
@@ -182,7 +178,6 @@ final class ApprovalCommandIntegrationTest extends TestCase
         self::assertSame([], $sql->queries);
         self::assertSame(0, $this->database->getConnection()->table(DatabaseApprovalLedger::TABLE)->count());
         self::assertStringContainsString('[settlement-approval] inbox_page_received', $output);
-        self::assertStringContainsString('"payment_type":132', $output);
         self::assertStringContainsString('Summary: pages=2 scanned=51 selected=1 filtered=50', $output);
         $summary = $this->logger->last('run_finished')['context'];
         self::assertSame(2, $summary['counts']['pages']);
@@ -197,7 +192,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_archive_failure_then_duplicate_message_does_not_repeat_any_crm_or_mail_effect(): void
     {
-        $transport = new ApprovalIntegrationTransport('LDR', 16);
+        $transport = new ApprovalIntegrationTransport('LDR');
         $transport->failArchiveOnce = true;
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'LDR');
@@ -230,7 +225,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_pagination_error_has_a_summary_without_exposing_the_next_link(): void
     {
-        $transport = new ApprovalIntegrationTransport('PLAW', 132);
+        $transport = new ApprovalIntegrationTransport('PLAW');
         $transport->approvalNextLink = 'https://untrusted.example/inbox?token=private-cursor';
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'PLAW', live: false, verbose: true);
@@ -251,7 +246,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_verbose_http_failure_redacts_provider_details_and_identifies_the_message(): void
     {
-        $transport = new ApprovalIntegrationTransport('LDR', 15);
+        $transport = new ApprovalIntegrationTransport('LDR');
         $transport->failArchiveOnce = true;
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'LDR', verbose: true);
@@ -272,7 +267,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
     public function test_approval_log_sink_failure_does_not_interrupt_or_duplicate_live_effects(): void
     {
         $this->logger->fail = true;
-        $transport = new ApprovalIntegrationTransport('LDR', 15);
+        $transport = new ApprovalIntegrationTransport('LDR');
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'LDR', verbose: true);
 
@@ -286,7 +281,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_empty_preview_has_zero_counts_and_no_offer_reads(): void
     {
-        $transport = new ApprovalIntegrationTransport('PLAW', 15);
+        $transport = new ApprovalIntegrationTransport('PLAW');
         $transport->archived = true;
         [$command] = $this->command($transport);
         [$exit, $output] = $this->dispatch($command, 'PLAW', live: false);
@@ -300,7 +295,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_failed_notification_keeps_message_and_uncertain_send_is_not_replayed(): void
     {
-        $transport = new ApprovalIntegrationTransport('PLAW', 15);
+        $transport = new ApprovalIntegrationTransport('PLAW');
         $transport->failNotification = true;
         [$command] = $this->command($transport);
         [$exit] = $this->dispatch($command, 'PLAW');
@@ -319,7 +314,7 @@ final class ApprovalCommandIntegrationTest extends TestCase
 
     public function test_invalid_report_recipients_block_business_updates_before_status_put(): void
     {
-        $transport = new ApprovalIntegrationTransport('LDR', 15);
+        $transport = new ApprovalIntegrationTransport('LDR');
         [$command, $sql] = $this->command($transport);
         $sql->recipients = ['Send_To' => 'not-an-email', 'Send_CC' => '', 'Send_BCC' => ''];
         [$exit, $output] = $this->dispatch($command, 'LDR');
@@ -400,7 +395,6 @@ final class ApprovalIntegrationTransport
     public bool $archived = false;
     public bool $failArchiveOnce = false;
     public bool $failNotification = false;
-    public bool $omitPaymentType = false;
     public ?string $approvalNextLink = null;
     public array $approvalPageUrls = [];
     public array $effects = [];
@@ -412,7 +406,7 @@ final class ApprovalIntegrationTransport
     public array $forthKeys = [];
     public string $sendPath = '';
 
-    public function __construct(private string $company, private int $paymentType)
+    public function __construct(private string $company)
     {
         $this->status = $company === 'LDR' ? '2075' : '2266';
     }
@@ -434,14 +428,13 @@ final class ApprovalIntegrationTransport
                     'id' => '456', 'contact_id' => '123',
                     'offer_status' => ['object' => 'settlement_offer_status', 'status_id' => $this->status, 'label' => 'Fixture status'],
                     'offer_valid_date' => '2099-12-31',
-                    'json' => ['start_date' => '12/31/2099'] + ($this->omitPaymentType ? [] : ['pay_type' => $this->paymentType]),
+                    'json' => ['start_date' => '12/31/2099'],
                 ]]);
             }
             if ($method === 'GET' && $path === '/v1/settlement_offer_status') {
                 return $this->json(['response' => [
                     'system_statuses' => [['id' => $this->company === 'LDR' ? '7' : '17', 'status_name' => 'Accepted']],
-                    'custom_statuses' => [['id' => $this->company === 'LDR' ? '99' : '199', 'status_name' => 'Client complete/ P-Creditor'],
-                        ['id' => $this->company === 'LDR' ? '2590' : '2591', 'status_name' => 'Accepted out of timestamp']],
+                    'custom_statuses' => [['id' => $this->company === 'LDR' ? '2590' : '2591', 'status_name' => 'Accepted out of timestamp']],
                     'status_event_mappings' => null, 'workflow' => null,
                 ]]);
             }

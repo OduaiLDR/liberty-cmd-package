@@ -57,7 +57,7 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
     {
         $command = new FakeEmailApprovalCommand();
         $command->mail = new FakeApprovalMailbox($pages);
-        $command->flow = new ApprovalProcessor(new SnapshotApprovalGateway(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099', 'pay_type' => 15]]));
+        $command->flow = new ApprovalProcessor(new SnapshotApprovalGateway(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099']]));
         $command->setOutput(new OutputStyle(new ArrayInput([]), new BufferedOutput()));
         return $command;
     }
@@ -76,35 +76,9 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
         self::assertSame([false], $command->processorCalls);
     }
 
-    public function test_the_command_wires_the_approval_switch_and_the_snowflake_payment_type(): void
+    public function test_the_command_reads_the_approval_switch(): void
     {
-        $command = new class extends ProcessSettlementApprovalEmails {
-            public array $asked = [];
-            public ?string $json = '{"pay_type":"21"}';
-            public function option($key = null) { return null; }
-            protected function sql(): \Cmd\Reports\Services\DBConnector { throw new RuntimeException('Not needed.'); }
-            protected function snowflake(string $brand): \Cmd\Reports\Services\DBConnector
-            {
-                $test = $this;
-                return new class($test, $brand) extends \Cmd\Reports\Services\DBConnector {
-                    public function __construct(private object $test, private string $brand) {}
-                    public function queryReadOnly(string $sql, array $bindings = [], int $timeoutSeconds = 60): array
-                    {
-                        $this->test->asked[] = $this->brand . ': ' . $sql;
-                        return ['data' => $this->test->json === null ? [] : [['JSON' => $this->test->json]]];
-                    }
-                };
-            }
-            public function gateway(): ApprovalGateway { return (new \ReflectionProperty(ApprovalProcessor::class, 'crm'))->getValue($this->processor(false)); }
-        };
-        $email = new ApprovalEmail('LDR', '123', '456', 'Bank', '0012');
-        self::assertSame(21, $command->gateway()->paymentType($email));
-        self::assertSame(['LDR: SELECT JSON FROM SETTLEMENT_OFFERS WHERE ID = 456'], $command->asked);
-        foreach ([null, '', '{}', 'broken'] as $json) {
-            $command->json = $json;
-            self::assertNull($command->gateway()->paymentType($email));
-        }
-
+        $command = new ProcessSettlementApprovalEmails();
         $approveFor = new \ReflectionMethod(ProcessSettlementApprovalEmails::class, 'approveFor');
         $previous = Env::getRepository()->get('SETTLEMENT_APPROVAL_EMAIL_APPROVE');
         try {
@@ -318,8 +292,7 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
         $crm = new class implements ApprovalGateway {
             public array $writes = [];
             public int $status = 2266;
-            public function offer(ApprovalEmail $e): ?array { return ['id' => '456', 'contact_id' => '123', 'offer_status' => $this->status, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099', 'pay_type' => 15]]; }
-            public function paymentType(ApprovalEmail $e): ?int { return null; }
+            public function offer(ApprovalEmail $e): ?array { return ['id' => '456', 'contact_id' => '123', 'offer_status' => $this->status, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099']]; }
             public function statusId(ApprovalEmail $e, string $label): string { return $label === 'Accepted' ? '7' : '99'; }
             public function assertReady(ApprovalEmail $e): void {}
             public function updateStatus(ApprovalEmail $e, string $id): void { $this->writes[] = 'status'; $this->status = (int) $id; }
@@ -379,7 +352,7 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
         $bodyFile = tempnam(sys_get_temp_dir(), 'approval-body-');
         $offerFile = tempnam(sys_get_temp_dir(), 'approval-offer-');
         file_put_contents($bodyFile, $this->message()['body']['content']);
-        file_put_contents($offerFile, json_encode(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099', 'pay_type' => 21]]));
+        file_put_contents($offerFile, json_encode(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099']]));
         try {
             $command = new class extends ProcessSettlementApprovalEmails {
                 public array $options = [];
@@ -392,7 +365,7 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
             $command->setOutput(new OutputStyle(new ArrayInput([]), $output));
             self::assertSame('settlement-approval:process', $command->getName());
             self::assertSame(0, $command->handle());
-            self::assertStringContainsString('PLAW settlement 456: would_approve -> Client complete/ P-Creditor', $output->fetch());
+            self::assertStringContainsString('PLAW settlement 456: would_approve -> Accepted', $output->fetch());
         } finally {
             unlink($bodyFile); unlink($offerFile);
         }
@@ -403,7 +376,7 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
         $bodyFile = tempnam(sys_get_temp_dir(), 'approval-cli-body-');
         $offerFile = tempnam(sys_get_temp_dir(), 'approval-cli-offer-');
         file_put_contents($bodyFile, $this->message()['body']['content']);
-        file_put_contents($offerFile, json_encode(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099', 'pay_type' => 15]]));
+        file_put_contents($offerFile, json_encode(['id' => '456', 'contact_id' => '123', 'offer_status' => 2266, 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099']]));
         try {
             $command = new ProcessSettlementApprovalEmails();
             $command->setLaravel(new class extends Container {
@@ -422,7 +395,6 @@ final class ProcessSettlementApprovalEmailsTest extends TestCase
             $text = $output->fetch();
             self::assertStringContainsString('PLAW settlement 456: would_approve -> Accepted', $text);
             self::assertStringContainsString('[settlement-approval] offer_checked', $text);
-            self::assertStringContainsString('"payment_type":15', $text);
         } finally {
             unlink($bodyFile); unlink($offerFile);
         }

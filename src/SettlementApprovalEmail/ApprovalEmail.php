@@ -10,6 +10,7 @@ final readonly class ApprovalEmail
     public const SUBJECT_PREFIX = 'Settlement Approval Data:';
     /** Forth's "QC complete / P-Client auth" status in each account: the offer is waiting for the client. */
     public const AWAITING_CLIENT_STATUS = ['LDR' => 2075, 'PLAW' => 2266];
+    public const ACCEPTED_LABEL = 'Accepted';
     public const LATE_LABEL = 'Accepted out of timestamp';
 
     public function __construct(
@@ -78,10 +79,5 @@ final readonly class ApprovalEmail
     {
         return '#' . $this->lastFour . ($this->company === 'PLAW' ? ' - CLIENT AUTHORIZATION OBTAINED - ' : ' - CLIENT AUTHORIZATION OBTAINED- ')
             . 'Client approved the settlement';
-    }
-
-    public static function targetLabel(int $paymentType): string
-    {
-        return in_array($paymentType, [15, 16, 132], true) ? 'Accepted' : 'Client complete/ P-Creditor';
     }
 }

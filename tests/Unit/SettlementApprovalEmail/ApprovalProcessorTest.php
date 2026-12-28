@@ -39,7 +39,7 @@ final class ApprovalProcessorTest extends TestCase
         self::assertSame('status_attempting', $ledger->rows[$this->email()->key()]['stage']);
     }
 
-    public function test_vba_payment_type_rules_for_both_companies_and_exact_note(): void
+    public function test_accepts_every_payment_type_for_both_companies_with_the_exact_note(): void
     {
         foreach (['LDR', 'PLAW'] as $company) {
             foreach ([15, 16, 132, 6, 20, 21, 999] as $type) {
@@ -48,7 +48,7 @@ final class ApprovalProcessorTest extends TestCase
                 $crm->record['json'] = json_encode(['start_date' => '12/31/2099', 'pay_type' => (string) $type]);
                 $email = $this->email($company);
                 self::assertSame('completed', $flow->process($email, 'original body'));
-                self::assertSame(in_array($type, [15, 16, 132], true) ? 'Accepted' : 'Client complete/ P-Creditor', $crm->label);
+                self::assertSame('Accepted', $crm->label);
                 self::assertSame(['status', 'note'], $crm->writes);
                 self::assertSame($company === 'LDR'
                     ? '#0012 - CLIENT AUTHORIZATION OBTAINED- Client approved the settlement'
@@ -190,7 +190,7 @@ final class ApprovalProcessorTest extends TestCase
     public function test_a_late_approval_is_never_accepted_as_normal(string $received, string $validUntil, string $start, string $label, string $suffix): void
     {
         [$flow, $crm, , $mail] = $this->setupFlow();
-        $crm->record = array_replace($crm->record, ['offer_valid_date' => $validUntil, 'json' => ['start_date' => $start, 'pay_type' => 15]]);
+        $crm->record = array_replace($crm->record, ['offer_valid_date' => $validUntil, 'json' => ['start_date' => $start]]);
         $email = new ApprovalEmail('LDR', '123', '456', 'Example Bank', '0012', 'mail-1', $received);
         self::assertSame('completed', $flow->process($email, 'body'));
         self::assertSame($label, $crm->label);
@@ -199,7 +199,7 @@ final class ApprovalProcessorTest extends TestCase
 
     public function test_an_offer_without_usable_dates_is_left_for_the_team(): void
     {
-        foreach ([['offer_valid_date' => null], ['offer_valid_date' => '0000-00-00'], ['json' => ['pay_type' => 15]], ['json' => ['start_date' => 'soon', 'pay_type' => 15]]] as $patch) {
+        foreach ([['offer_valid_date' => null], ['offer_valid_date' => '0000-00-00'], ['json' => []], ['json' => ['start_date' => 'soon']]] as $patch) {
             [$flow, $crm, , $mail] = $this->setupFlow();
             $crm->record = array_replace($crm->record, $patch);
             self::assertSame('missing_dates', $flow->preview($this->email())['reason']);
@@ -209,20 +209,9 @@ final class ApprovalProcessorTest extends TestCase
         }
     }
 
-    public function test_payment_type_comes_from_snowflake_when_the_api_leaves_it_out(): void
+    public function test_customer_mismatch_or_broken_offer_data_never_mutates_crm(): void
     {
-        foreach ([[15, 'Accepted'], [21, 'Client complete/ P-Creditor']] as [$type, $label]) {
-            [$flow, $crm] = $this->setupFlow();
-            unset($crm->record['json']['pay_type']);
-            $crm->snowflakePaymentType = $type;
-            self::assertSame('completed', $flow->process($this->email(), 'body'));
-            self::assertSame($label, $crm->label);
-        }
-    }
-
-    public function test_customer_mismatch_or_bad_payment_data_never_mutates_crm(): void
-    {
-        foreach ([['contact_id' => '999'], ['json' => '{"start_date":"12/31/2099"}'], ['json' => 'broken json']] as $patch) {
+        foreach ([['contact_id' => '999'], ['json' => 'broken json']] as $patch) {
             [$flow, $crm, $ledger, $mail] = $this->setupFlow();
             $crm->record = array_replace($crm->record, $patch);
             try { $flow->process($this->email(), 'body'); self::fail('Expected validation failure.'); }
@@ -304,15 +293,13 @@ final class ApprovalProcessorTest extends TestCase
 
 final class FakeApprovalCrm implements ApprovalGateway
 {
-    public ?array $record = ['id' => '456', 'contact_id' => '123', 'offer_status' => '2075', 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099', 'pay_type' => 15]];
-    public ?int $snowflakePaymentType = null;
+    public ?array $record = ['id' => '456', 'contact_id' => '123', 'offer_status' => '2075', 'offer_valid_date' => '2099-12-31', 'json' => ['start_date' => '12/31/2099']];
     public array $writes = [];
     public string $fail = '';
     public string $label = '';
     public string $note = '';
     public function offer(ApprovalEmail $email): ?array { return $this->record; }
-    private const LABELS = ['Accepted' => '7', 'Client complete/ P-Creditor' => '99', 'Accepted out of timestamp' => '2590'];
-    public function paymentType(ApprovalEmail $email): ?int { return $this->snowflakePaymentType; }
+    private const LABELS = ['Accepted' => '7', 'Accepted out of timestamp' => '2590'];
     public function statusId(ApprovalEmail $email, string $label): string { return self::LABELS[$label]; }
     public function assertReady(ApprovalEmail $email): void {}
     public function updateStatus(ApprovalEmail $email, string $statusId): void

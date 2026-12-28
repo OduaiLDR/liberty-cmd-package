@@ -52,11 +52,9 @@ final class ApprovalProcessor
             $this->ymd($offer['start_date'] ?? $this->details($offer)['start_date'] ?? null),
         );
         if ($path === null) return $context + ['reason' => 'missing_dates'];
-        if ($path === 'B') return $context + ['target' => ApprovalEmail::LATE_LABEL];
 
-        $log?->event('payment_type_read_started');
-        $paymentType = $this->paymentType($offer, $email);
-        return $context + ['payment_type' => $paymentType, 'target' => ApprovalEmail::targetLabel($paymentType)];
+        // The old bot sent some payment types to "Client complete/ P-Creditor". The team stopped using it (checked 2026-12-28).
+        return $context + ['target' => $path === 'B' ? ApprovalEmail::LATE_LABEL : ApprovalEmail::ACCEPTED_LABEL];
     }
 
     public function process(ApprovalEmail $email, string $body, ?ApprovalRunLog $log = null): string
@@ -226,14 +224,5 @@ final class ApprovalProcessor
         }
         // Forth can send 0000-00-00 for an empty date.
         return (int) $date->format('Y') < 2000 ? null : $date->format('Y-m-d');
-    }
-
-    private function paymentType(array $offer, ApprovalEmail $email): int
-    {
-        $type = $this->details($offer)['pay_type'] ?? $this->crm->paymentType($email);
-        if ((!is_int($type) && !is_string($type)) || !ctype_digit((string) $type) || (int) $type < 1) {
-            throw new RuntimeException('Offer payment type is missing or invalid.');
-        }
-        return (int) $type;
     }
 }
