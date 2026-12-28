@@ -76,7 +76,7 @@ final class PmodReviewTaskService
             'A client request has to be finished by hand: ' . $this->actionLabel($workItem) . '.',
             $result->status === 'partial_update' ? 'Only part of it was changed automatically.' : '',
             $reason !== '' ? 'Reason: ' . $reason . '.' : '',
-            'The details are in the PMOD note on this contact.',
+            'The details are in the note added to this contact at the same time.',
             'Complete this task only after the change is made in Forth, because the client then sees the request as completed.',
             'If it cannot be done, contact the client and leave this task open.',
             'If another team should do it, reassign this task.',

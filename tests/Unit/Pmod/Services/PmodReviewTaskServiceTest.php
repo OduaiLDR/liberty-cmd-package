@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Cmd\Reports\Tests\Unit\Pmod\Services;
 
+use Cmd\Reports\Pmod\Actions\CapturePmodRequestAction;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
@@ -67,6 +68,17 @@ final class PmodReviewTaskServiceTest extends TestCase
             self::assertStringContainsString('Reason: no matching transaction.', $task['task_note']);
             self::assertStringContainsString('Complete this task only after the change is made in Forth', $task['task_note']);
         }
+    }
+
+    public function test_the_note_for_the_client_shows_a_plain_name(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+
+        (new CapturePmodRequestAction($gateway, PmodActionType::ADD_BANK_ACCOUNT))
+            ->handle($this->request(['actionType' => PmodActionType::ADD_BANK_ACCOUNT]));
+
+        self::assertStringStartsWith('Add Bank Account — Requires Manual Review', $gateway->notes[0]['content']);
+        self::assertStringNotContainsString('add_bank_account', $gateway->notes[0]['content']);
     }
 
     public function test_a_half_finished_request_gets_a_task_too(): void

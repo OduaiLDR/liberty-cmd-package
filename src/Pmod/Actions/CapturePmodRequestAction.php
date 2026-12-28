@@ -46,7 +46,8 @@ final class CapturePmodRequestAction implements PmodActionHandler
 
     private function buildNote(PmodWorkItem $workItem): string
     {
-        $action = $workItem->actionType->label ?? $workItem->actionType->value;
+        // Clients can read this note, so it carries the plain name and not our internal one.
+        $action = ucwords(str_replace('_', ' ', $workItem->actionType->value));
         $dates  = implode(', ', $workItem->originalDates ?: $workItem->targetDates ?: []);
         $amount = $workItem->amount ?? ($workItem->amounts[0] ?? null);
 
