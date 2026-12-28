@@ -1363,9 +1363,10 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
 
     public function getGatewayHold(PmodWorkItem $workItem): array
     {
-        // Forth Pay's client id is the CRM contact id (checked on both accounts, 2026-12-23).
+        // Forth Pay's client id is the CRM contact id, and the hold is inside dpg_hold. Clients who are
+        // not on hold have it too, with on_hold false (checked on both accounts, 2026-12-28).
         $response = $this->payClient($workItem->tenantId)->get("/clients/{$workItem->contactId}");
-        $onHold = $response->json('response.on_hold');
+        $onHold = $response->json('response.dpg_hold.on_hold');
 
         if (!$response->successful() || !is_bool($onHold)) {
             Log::error('PMOD: Failed to read the gateway hold', [
@@ -1375,7 +1376,7 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
             throw new \RuntimeException('Failed to read the gateway hold');
         }
 
-        return ['on_hold' => $onHold, 'reason' => $response->json('response.hold_reason')];
+        return ['on_hold' => $onHold, 'reason' => $response->json('response.dpg_hold.hold_reason')];
     }
 
     public function requestHoldRelease(PmodWorkItem $workItem, string $notes): array
