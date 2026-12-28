@@ -5,7 +5,7 @@
   "require": {
     "php": "^8.3 || ^8.4",
     "firebase/php-jwt": "^6.0 || ^7.0",
-    "guzzlehttp/guzzle": "^7.10",
+    "guzzlehttp/guzzle": "^7.17.1",
     "phpoffice/phpspreadsheet": "^1.29",
     "phpseclib/phpseclib": "^3.0",
     "symfony/panther": "^2.1",
