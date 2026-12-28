@@ -17,7 +17,8 @@ final class PmodEmailNotificationService
     {
     }
 
-    public function sendResult(PmodWorkItem $workItem, PmodResult $result): bool
+    /** @param string|null $taskId the Forth task the request was handed over with, if there is one */
+    public function sendResult(PmodWorkItem $workItem, PmodResult $result, ?string $taskId = null): bool
     {
         if (! $this->enabled()) {
             return false;
@@ -29,9 +30,15 @@ final class PmodEmailNotificationService
         return $this->send(
             workItem:      $workItem,
             statusLabel:   $success ? 'Success' : ($captured ? 'Captured' : 'Failure'),
-            subjectPrefix: $success ? 'PMOD Success' : ($captured ? 'ACTION REQUIRED: PMOD Manual Review' : 'HIGH PRIORITY: PMOD Failure'),
+            subjectPrefix: match (true) {
+                $success => 'PMOD Success',
+                $captured && $taskId !== null => 'PMOD Manual Review (Forth task created)',
+                $captured => 'ACTION REQUIRED: PMOD Manual Review',
+                default => 'HIGH PRIORITY: PMOD Failure',
+            },
             summary:       $result->message,
             details:       $result->metadata,
+            taskId:        $taskId,
         );
     }
 
@@ -63,6 +70,7 @@ final class PmodEmailNotificationService
         string $subjectPrefix,
         string $summary,
         array $details,
+        ?string $taskId = null,
     ): bool {
         try {
             $failureType = $this->failureType($details);
@@ -95,7 +103,7 @@ final class PmodEmailNotificationService
 
             $sent = (new EmailSenderService())->sendMailHtml(
                 sprintf('%s - %s - Contact %s', $subjectPrefix, $this->actionLabel($workItem), $workItem->contactId),
-                $this->body($workItem, $statusLabel, $summary, $details, $settings['high_priority']),
+                $this->body($workItem, $statusLabel, $summary, $details, $settings['high_priority'], $taskId),
                 $to,
                 $cc,
                 $settings['bcc'],
@@ -160,10 +168,10 @@ final class PmodEmailNotificationService
     /**
      * @param array<string, mixed> $details
      */
-    private function body(PmodWorkItem $workItem, string $statusLabel, string $summary, array $details, bool $highPriority): string
+    private function body(PmodWorkItem $workItem, string $statusLabel, string $summary, array $details, bool $highPriority, ?string $taskId = null): string
     {
         if ($statusLabel === 'Captured') {
-            return $this->capturedBody($workItem, $details);
+            return $this->capturedBody($workItem, $details, $taskId);
         }
 
         $rows = [
@@ -189,22 +197,8 @@ final class PmodEmailNotificationService
         return $html;
     }
 
-    /** Where the team marks the request as done, so the client stops seeing it as in review. */
-    private function closeRequestLink(PmodWorkItem $workItem): string
-    {
-        $page = (string) config('services.pmod.requests_url');
-        if ($page === '') {
-            return '';
-        }
-
-        $url = $page . '?search=' . rawurlencode($workItem->idempotencyKey);
-
-        return '<p>When it is done in Forth, open <a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8')
-            . '">this request</a> and click "Mark as Processed", so the client sees it as completed.</p>';
-    }
-
     /** @param array<string, mixed> $details */
-    private function capturedBody(PmodWorkItem $workItem, array $details): string
+    private function capturedBody(PmodWorkItem $workItem, array $details, ?string $taskId): string
     {
         $e        = fn (mixed $v): string => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
         $action   = $this->actionLabel($workItem);
@@ -280,10 +274,13 @@ final class PmodEmailNotificationService
             : '';
 
         return '<p>Hi,</p>'
-            . '<p>The following payment modification request needs to be completed manually in Forth CRM.</p>'
+            . ($taskId !== null
+                // One team works each request. Two teams doing it could add the same creditor or payment twice.
+                ? '<p>The following payment modification request was given to Billing as Forth task ' . $e($taskId)
+                    . '. <strong>Please do not make the change from this email.</strong></p>'
+                : '<p>The following payment modification request needs to be completed manually in Forth CRM.</p>')
             . $buildTable($requestRows)
             . $submittedSection
-            . $this->closeRequestLink($workItem)
             ;
     }
 }

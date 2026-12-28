@@ -7,6 +7,7 @@ namespace Cmd\Reports\Pmod\Jobs;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Services\PmodDispatcher;
 use Cmd\Reports\Pmod\Services\PmodEmailNotificationService;
+use Cmd\Reports\Pmod\Services\PmodReviewTaskService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -64,7 +65,7 @@ final class ProcessPmodWorkItemJob implements ShouldQueue, ShouldBeUnique
         return $this->workItem->queueKey();
     }
 
-    public function handle(PmodDispatcher $dispatcher, PmodEmailNotificationService $emails): void
+    public function handle(PmodDispatcher $dispatcher, PmodEmailNotificationService $emails, PmodReviewTaskService $tasks): void
     {
         $lock = Cache::lock($this->workItem->queueKey(), 600);
 
@@ -91,8 +92,9 @@ final class ProcessPmodWorkItemJob implements ShouldQueue, ShouldBeUnique
             }
 
             $result = $dispatcher->dispatch($this->workItem);
-            $notified = $emails->sendResult($this->workItem, $result);
-            $this->updateTrackedRequest($result->status, $result->message, $result->metadata, notified: $notified);
+            $taskId = $tasks->create($this->workItem, $result);
+            $notified = $emails->sendResult($this->workItem, $result, $taskId);
+            $this->updateTrackedRequest($result->status, $result->message, $result->metadata, notified: $notified, taskId: $taskId);
 
             Log::info('Processed PMOD work item.', [
                 'queue_key'       => $this->workItem->queueKey(),
@@ -250,7 +252,7 @@ final class ProcessPmodWorkItemJob implements ShouldQueue, ShouldBeUnique
     /**
      * @param array<string, mixed> $metadata
      */
-    private function updateTrackedRequest(string $status, string $message, array $metadata, bool $notified): void
+    private function updateTrackedRequest(string $status, string $message, array $metadata, bool $notified, ?string $taskId = null): void
     {
         try {
             if (! DB::getSchemaBuilder()->hasTable('pmod_requests')) {
@@ -274,7 +276,7 @@ final class ProcessPmodWorkItemJob implements ShouldQueue, ShouldBeUnique
                     'processed_at' => now(),
                     'failed_at' => $this->statusForResult($status) === 'failed' ? now() : null,
                     'updated_at' => now(),
-                ]);
+                ] + ($taskId !== null ? ['review_task_id' => $taskId] : []));
         } catch (Throwable $e) {
             Log::warning('Could not update tracked PMOD request from package job.', [
                 'idempotency_key' => $this->workItem->idempotencyKey,

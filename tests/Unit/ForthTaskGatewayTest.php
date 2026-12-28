@@ -111,6 +111,19 @@ final class ForthTaskGatewayTest extends TestCase
         self::assertSame(1, (new ForthPayPmodExecutionGateway())->getContactTasks('ldr', '123')['total']);
     }
 
+    public function test_reads_one_task_and_answers_null_when_it_is_gone(): void
+    {
+        Http::fakeSequence('api.forthcrm.com/v1/tasks/75312798')
+            ->push(['response' => ['object' => 'task', 'id' => '75312798', 'task_completed' => '1'], 'status' => ['code' => 200]])
+            ->push(['status' => ['code' => 404]], 404)
+            ->push(['response' => ['id' => '5'], 'status' => ['code' => 200]]);
+        $gateway = new ForthPayPmodExecutionGateway();
+
+        self::assertSame('1', $gateway->getTask('ldr', '75312798')['task_completed']);
+        self::assertNull($gateway->getTask('ldr', '75312798'));
+        self::assertNull($gateway->getTask('ldr', '75312798'), 'another task is never taken for this one');
+    }
+
     public function test_create_posts_the_payload_and_returns_the_new_id(): void
     {
         Http::fake(['api.forthcrm.com/v1/tasks' => Http::response([
