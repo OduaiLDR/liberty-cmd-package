@@ -5,11 +5,34 @@ declare(strict_types=1);
 namespace Cmd\Reports\Tests\Support;
 
 use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
+use Cmd\Reports\Pmod\Contracts\PmodTaskGateway;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use RuntimeException;
 
-final class FakePmodExecutionGateway implements PmodExecutionGateway
+final class FakePmodExecutionGateway implements PmodExecutionGateway, PmodTaskGateway
 {
+    /** @var list<array<string, mixed>> */
+    public array $tasks = [];
+
+    public ?string $createTaskResult = '900';
+
+    public ?string $createTaskException = null;
+
+    public function createTask(string $tenantId, array $payload): ?string
+    {
+        if ($this->createTaskException !== null) {
+            throw new RuntimeException($this->createTaskException);
+        }
+        $this->tasks[] = ['tenant_id' => $tenantId] + $payload;
+
+        return $this->createTaskResult;
+    }
+
+    public function getTask(string $tenantId, string $taskId): ?array
+    {
+        return null;
+    }
+
     /**
      * @var list<array<string, mixed>>
      */

@@ -6,6 +6,7 @@ namespace Cmd\Reports\Pmod\Services;
 
 use Cmd\Reports\Pmod\Contracts\PmodCreditorDirectory;
 use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
+use Cmd\Reports\Pmod\Contracts\PmodTaskGateway;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Support\PmodBusinessDateResolver;
 use Cmd\Reports\Services\DBConnector;
@@ -13,7 +14,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Http;
 
-final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCreditorDirectory
+final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCreditorDirectory, PmodTaskGateway
 {
     private const FORTH_CRM_BASE_URL = 'https://api.forthcrm.com/v1';
     private const FORTH_PAY_BASE_URL = 'https://api.forthpay.com/v1';
@@ -216,6 +217,29 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         Log::info('Forth tasks: created', $context + ['task_id' => (string) $id]);
 
         return (string) $id;
+    }
+
+    /** One Forth CRM task: GET /tasks/{id}. A deleted task answers 404 (verified 2026-12-01). */
+    public function getTask(string $tenantId, string $taskId): ?array
+    {
+        $context = ['tenant_id' => $tenantId, 'task_id' => $taskId];
+
+        try {
+            $response = $this->crmClient($tenantId)->get("/tasks/{$taskId}");
+        } catch (\Throwable $e) {
+            Log::warning('Forth tasks: read failed', $context + ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        $task = $response->json('response');
+        if (!$response->successful() || !is_array($task) || (string) ($task['id'] ?? '') !== $taskId) {
+            Log::warning('Forth tasks: read rejected or unexpected shape', $context + ['status' => $response->status()]);
+
+            return null;
+        }
+
+        return $task;
     }
 
     public function getContactTransactions(PmodWorkItem $workItem): array

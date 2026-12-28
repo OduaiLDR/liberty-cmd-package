@@ -27,7 +27,7 @@ class PmodDispatcherTest extends TestCase
         $this->assertSame('captured_for_manual_review', $result->status);
         $this->assertCount(1, $gateway->notes);
         $this->assertSame('392014299', $gateway->notes[0]['contact_id']);
-        $this->assertStringContainsString('pmod_increase_payments', $gateway->notes[0]['content']);
+        $this->assertStringContainsString('Pmod Increase Payments', $gateway->notes[0]['content']);
         $this->assertStringContainsString('Contact ID : 392014299', $gateway->notes[0]['content']);
         $this->assertStringContainsString('Requested by : Admin(Avinash)', $gateway->notes[0]['content']);
     }
