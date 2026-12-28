@@ -71,11 +71,23 @@ final class ForthGatewayHoldTest extends TestCase
     public function test_reads_the_hold_and_its_reason(): void
     {
         Http::fake(['api.forthpay.com/v1/clients/542851741' => Http::response([
-            'response' => ['id' => 542851741, 'paused' => false, 'on_hold' => true, 'hold_reason' => 'Authorization Invalid'],
+            'response' => ['id' => 542851741, 'paused' => false, 'dpg_hold' => ['on_hold' => true, 'hold_reason' => 'Authorization Invalid', 'hold_notes' => null]],
         ])]);
 
         self::assertSame(
             ['on_hold' => true, 'reason' => 'Authorization Invalid'],
+            (new ForthPayPmodExecutionGateway())->getGatewayHold($this->workItem()),
+        );
+    }
+
+    public function test_reads_a_client_who_is_not_on_hold(): void
+    {
+        Http::fake(['api.forthpay.com/v1/clients/542851741' => Http::response([
+            'response' => ['id' => 542851741, 'paused' => false, 'dpg_hold' => ['on_hold' => false, 'hold_reason' => null, 'hold_notes' => null]],
+        ])]);
+
+        self::assertSame(
+            ['on_hold' => false, 'reason' => null],
             (new ForthPayPmodExecutionGateway())->getGatewayHold($this->workItem()),
         );
     }
