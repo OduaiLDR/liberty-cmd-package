@@ -11,6 +11,7 @@ use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
 use Cmd\Reports\Pmod\Support\PmodBusinessDateResolver;
+use Cmd\Reports\Pmod\Support\PmodCreditorStatement;
 
 final class AddCreditorAndExtendProgramAction implements PmodActionHandler
 {
@@ -145,6 +146,8 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
             }
         }
 
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, true);
+
         $noteLines = [
             'Add Creditor and Extend Program Request:',
             'Request Status: ' . (empty($extensionErrors) ? 'Successful' : 'Partial — see errors'),
@@ -157,13 +160,18 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
             'Months Extended: ' . $monthsToExtend,
             'Drafts Created: ' . count($extensionResults),
             'Monthly Payment: $' . number_format((float) $amount, 2),
+            $statement['line'],
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
-        $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter($noteLines)));
 
         return new PmodResult(
-            status:   empty($extensionErrors) ? 'updated' : 'captured_for_manual_review',
+            status:   match (true) {
+                !empty($extensionErrors) => 'captured_for_manual_review',
+                $statement['filed'] === false => 'partial_update',
+                default => 'updated',
+            },
             message:  sprintf('Add Creditor and Extend Program: debt created, %d draft(s) added for contact [%s].', count($extensionResults), $workItem->contactId),
             metadata: [
                 'action_type'      => $workItem->actionType->value,
@@ -180,6 +188,8 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
                     $extensionResults,
                 ))),
                 'extension_errors' => $extensionErrors,
+                ...$statement['metadata'],
+                ...($statement['filed'] === false ? ['reason' => 'statement_not_filed'] : []),
             ],
         );
     }
@@ -213,17 +223,21 @@ final class AddCreditorAndExtendProgramAction implements PmodActionHandler
     /** @param array<string, mixed> $metadata */
     private function capture(PmodWorkItem $workItem, string $message, array $metadata): PmodResult
     {
-        $this->gateway->createContactNote($workItem, implode("\n", [
+        // Filed here too, so the person finishing the request has it.
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, $this->allowLiveDraftUpdates);
+
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter([
             'PMOD Add Creditor and Extend Program requires manual review.',
             'Reason: ' . $message,
             'Contact ID: ' . $workItem->contactId,
             'Requested By: ' . $workItem->requestedBy,
-        ]));
+            $statement['line'],
+        ])));
 
         return new PmodResult(
             status:   'captured_for_manual_review',
             message:  $message,
-            metadata: [...$metadata, 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
+            metadata: [...$metadata, ...$statement['metadata'], 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
         );
     }
 }

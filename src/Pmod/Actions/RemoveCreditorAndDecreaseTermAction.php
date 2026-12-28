@@ -9,6 +9,7 @@ use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Cmd\Reports\Pmod\Support\PmodCreditorStatement;
 use Cmd\Reports\Pmod\Support\PmodDebtMatcher;
 
 final class RemoveCreditorAndDecreaseTermAction implements PmodActionHandler
@@ -92,6 +93,8 @@ final class RemoveCreditorAndDecreaseTermAction implements PmodActionHandler
         $debtId       = (string) ($debt['id'] ?? '');
         $cancelResult = $this->gateway->cancelDebt($workItem, $debtId);
 
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, true);
+
         $noteLines = [
             'Remove Creditor and Decrease Term Request:',
             'Request Status: Successful',
@@ -106,13 +109,14 @@ final class RemoveCreditorAndDecreaseTermAction implements PmodActionHandler
             // or the drafts. createContactNote() posts with public = true, so the
             // client reads this - telling them their term was recalculated when
             // their payments and dates are unchanged is worse than saying nothing.
+            $statement['line'],
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
-        $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter($noteLines)));
 
         return new PmodResult(
-            status: 'updated',
+            status: $statement['filed'] === false ? 'partial_update' : 'updated',
             message: sprintf('Remove Creditor and Decrease Term: creditor excluded from the program for contact [%s]; the draft schedule is unchanged.', $workItem->contactId),
             metadata: [
                 'action_type'        => $workItem->actionType->value,
@@ -122,6 +126,8 @@ final class RemoveCreditorAndDecreaseTermAction implements PmodActionHandler
                 'months_to_decrease' => $monthsToDecrease,
                 'drafts_cancelled'   => 0,
                 'cancel_result'      => $cancelResult,
+                ...$statement['metadata'],
+                ...($statement['filed'] === false ? ['reason' => 'statement_not_filed'] : []),
             ],
         );
     }
@@ -129,17 +135,21 @@ final class RemoveCreditorAndDecreaseTermAction implements PmodActionHandler
     /** @param array<string, mixed> $metadata */
     private function capture(PmodWorkItem $workItem, string $message, array $metadata): PmodResult
     {
-        $this->gateway->createContactNote($workItem, implode("\n", [
+        // Filed here too, so the person finishing the request has it.
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, $this->allowLiveDraftUpdates);
+
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter([
             'PMOD Remove Creditor and Decrease Term requires manual review.',
             'Reason: ' . $message,
             'Contact ID: ' . $workItem->contactId,
             'Requested By: ' . $workItem->requestedBy,
-        ]));
+            $statement['line'],
+        ])));
 
         return new PmodResult(
             status: 'captured_for_manual_review',
             message: $message,
-            metadata: [...$metadata, 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
+            metadata: [...$metadata, ...$statement['metadata'], 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
         );
     }
 }

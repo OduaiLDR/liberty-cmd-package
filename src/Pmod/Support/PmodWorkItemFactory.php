@@ -105,7 +105,7 @@ final class PmodWorkItemFactory
             increaseAmount: self::nullableString($normalizedPayload['increase_amount'] ?? null),
             totalAmount: self::nullableString($normalizedPayload['total_amount'] ?? null) ?? self::nullableString($normalizedPayload['amount'] ?? null),
             frequency: self::nullableString($normalizedPayload['frequency'] ?? null),
-            attachments: self::attachments($normalizedPayload, ['banking_update', 'banking', 'bank_account']),
+            attachments: self::attachments($normalizedPayload, ['banking_update', 'banking', 'bank_account', 'creditor_change', 'creditor', 'creditor_update']),
             paymentChange: [
                 'mode' => self::modeForAction($actionType),
                 'original_dates' => $originalDates,
@@ -254,8 +254,8 @@ final class PmodWorkItemFactory
 
     /**
      * Files sent with the request: a top-level `attachments` list (our documented contract) and the
-     * same list nested in a banking container, which is where the portal sends the signed bank
-     * authorization (`banking_update.attachments`, seen in production from 2026-11-17). Each item
+     * same list nested in the banking or creditor block. The portal sends the signed bank authorization
+     * nested (`banking_update.attachments`, seen in production from 2026-11-17). Each item
      * keeps its name, type and base64 content; an item with no content is dropped. structuredSubset()
      * keeps scalars only, so without this the nested list never reached the work item.
      *

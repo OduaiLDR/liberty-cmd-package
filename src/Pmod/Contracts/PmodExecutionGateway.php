@@ -55,6 +55,12 @@ interface PmodExecutionGateway
     public function uploadContactDocument(PmodWorkItem $workItem, string $base64Content, string $fileName, string $description, string $docType): array;
 
     /**
+     * The client's name and, when there is one, the co-applicant's.
+     * @return list<array{first_name: string, last_name: string}>
+     */
+    public function getContactNames(PmodWorkItem $workItem): array;
+
+    /**
      * The client's current Forth gateway hold. The reason is Forth's own label, e.g. "Banking Information Changed".
      * @return array{on_hold: bool, reason: ?string}
      */
