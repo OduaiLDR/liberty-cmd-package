@@ -9,6 +9,8 @@ use Cmd\Reports\Pmod\Contracts\PmodExecutionGateway;
 use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
+use Cmd\Reports\Pmod\Support\PmodAccountHolderMatcher;
+use Cmd\Reports\Pmod\Support\PmodAttachments;
 use Throwable;
 
 final class AddBankAccountAction implements PmodActionHandler
@@ -76,7 +78,7 @@ final class AddBankAccountAction implements PmodActionHandler
 
         // The legacy bot never changed a bank account without the client's signed authorization: an
         // email with no attachment was archived unprocessed. Here it is sent for manual review instead.
-        $authorization = $this->authorizationDocument($workItem);
+        $authorization = PmodAttachments::valid($workItem, 'Bank authorization.pdf')[0] ?? null;
         if ($authorization === null) {
             return $this->capture($workItem, 'Add Bank Account requires the signed authorization document.', [
                 'reason'               => 'missing_authorization_document',
@@ -88,15 +90,21 @@ final class AddBankAccountAction implements PmodActionHandler
         if ($docType === null) {
             return $this->capture($workItem, sprintf('No authorization document type is set up for %s yet.', $workItem->company->value), [
                 'reason'        => 'authorization_document_type_unknown',
-                'authorization' => $this->describe($authorization),
+                'authorization' => PmodAttachments::describe($authorization),
             ]);
+        }
+
+        // Only the client's or the co-applicant's own account. Read-only, so a dry run checks it too.
+        $nameProblem = $this->accountHolderProblem($workItem);
+        if ($nameProblem !== null) {
+            return $this->capture($workItem, $nameProblem['message'], ['reason' => $nameProblem['reason']]);
         }
 
         if (!$this->allowLiveDraftUpdates || $workItem->dryRun) {
             return $this->capture($workItem, 'Add Bank Account matched but live updates are disabled.', [
                 'reason'        => $workItem->dryRun ? 'dry_run_only' : 'live_draft_updates_disabled',
                 'banking_data'  => array_keys($bankingUpdate),
-                'authorization' => $this->describe($authorization) + ['doc_type' => $docType],
+                'authorization' => PmodAttachments::describe($authorization) + ['doc_type' => $docType],
             ]);
         }
 
@@ -115,7 +123,7 @@ final class AddBankAccountAction implements PmodActionHandler
             return $this->capture($workItem, 'Uploading the signed authorization failed, so the bank account was not changed.', [
                 'reason'        => 'authorization_upload_failed',
                 'error'         => $exception->getMessage(),
-                'authorization' => $this->describe($authorization) + ['doc_type' => $docType],
+                'authorization' => PmodAttachments::describe($authorization) + ['doc_type' => $docType],
             ]);
         }
 
@@ -127,7 +135,7 @@ final class AddBankAccountAction implements PmodActionHandler
             // number and 404s the entire request if it is present: "Bank Name will
             // be searched with Routing Number. Do not pass any value for bank_name."
             // Verified against production 2026-08-28 — this was the June failure.
-            'account_holder_name' => $bankingUpdate['account_holder_name'] ?? $bankingUpdate['name_on_account'] ?? null,
+            'account_holder_name' => $this->accountHolder($workItem),
         ]);
 
         $hold = $this->releaseHold($workItem);
@@ -157,13 +165,39 @@ final class AddBankAccountAction implements PmodActionHandler
                 'action_type'          => $workItem->actionType->value,
                 'contact_id'           => $workItem->contactId,
                 'account_type'         => $bankingUpdate['account_type'],
-                'authorization'        => $this->describe($authorization) + ['doc_type' => $docType],
+                'authorization'        => PmodAttachments::describe($authorization) + ['doc_type' => $docType],
                 'authorization_upload' => $upload,
                 'bank_account_result'  => $result,
                 'gateway_hold'         => $hold,
                 'resume_payments'      => $resume,
             ],
         );
+    }
+
+    private function accountHolder(PmodWorkItem $workItem): string
+    {
+        return trim((string) ($workItem->bankingUpdate['account_holder_name'] ?? $workItem->bankingUpdate['name_on_account'] ?? ''));
+    }
+
+    /** @return array{reason: string, message: string}|null */
+    private function accountHolderProblem(PmodWorkItem $workItem): ?array
+    {
+        $holder = $this->accountHolder($workItem);
+        if ($holder === '') {
+            return ['reason' => 'missing_account_holder_name', 'message' => 'Add Bank Account requires the name on the account.'];
+        }
+
+        try {
+            $names = $this->gateway->getContactNames($workItem);
+        } catch (Throwable) {
+            // The gateway logged the cause.
+            return ['reason' => 'account_holder_check_failed', 'message' => 'The name on the bank account could not be checked.'];
+        }
+
+        return PmodAccountHolderMatcher::matches($holder, $names) ? null : [
+            'reason'  => 'account_holder_name_mismatch',
+            'message' => 'The name on the bank account does not match the client or the co-applicant.',
+        ];
     }
 
     /**
@@ -218,58 +252,22 @@ final class AddBankAccountAction implements PmodActionHandler
         return ['result' => $result, 'note' => $result === 'resumed' ? 'Resumed' : 'Were not paused'];
     }
 
-    /**
-     * The first attachment whose content is valid, non-empty base64.
-     *
-     * @return array{file_name: string, content_type: ?string, content_base64: string, bytes: int}|null
-     */
-    private function authorizationDocument(PmodWorkItem $workItem): ?array
-    {
-        foreach ($workItem->attachments as $attachment) {
-            $content = $attachment['content_base64'] ?? null;
-            if (!is_string($content) || $content === '') {
-                continue;
-            }
-
-            $decoded = base64_decode($content, true);
-            if ($decoded === false || $decoded === '') {
-                continue;
-            }
-
-            return [
-                'file_name'      => (string) ($attachment['file_name'] ?? 'Bank authorization.pdf'),
-                'content_type'   => isset($attachment['content_type']) ? (string) $attachment['content_type'] : null,
-                'content_base64' => $content,
-                'bytes'          => strlen($decoded),
-            ];
-        }
-
-        return null;
-    }
-
-    /**
-     * What the result and notes may say about the authorization: never its content.
-     *
-     * @param array{file_name: string, content_type: ?string, bytes: int} $authorization
-     * @return array{file_name: string, content_type: ?string, bytes: int}
-     */
-    private function describe(array $authorization): array
-    {
-        return [
-            'file_name'    => $authorization['file_name'],
-            'content_type' => $authorization['content_type'],
-            'bytes'        => $authorization['bytes'],
-        ];
-    }
-
     /** @param array<string, mixed> $metadata */
     private function capture(PmodWorkItem $workItem, string $message, array $metadata): PmodResult
     {
+        // Clients can read this note, so the numbers are masked.
+        $banking = $workItem->bankingUpdate;
+        $mask = static fn (mixed $number): string => trim((string) $number) === '' ? 'Not given' : '***' . substr(trim((string) $number), -4);
+
         $this->gateway->createContactNote($workItem, implode("\n", [
             'PMOD Add Bank Account requires manual review.',
             'Reason: ' . $message,
             'Contact ID: ' . $workItem->contactId,
             'Requested By: ' . $workItem->requestedBy,
+            'Name on Account: ' . ($this->accountHolder($workItem) ?: 'Not given'),
+            'Account Type: ' . (trim((string) ($banking['account_type'] ?? '')) ?: 'Not given'),
+            'Routing Number: ' . $mask($banking['routing_number'] ?? null),
+            'Account Number: ' . $mask($banking['account_number'] ?? null),
         ]));
 
         return new PmodResult(

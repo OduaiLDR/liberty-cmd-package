@@ -149,6 +149,11 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway
         return ['file_name' => $fileName, 'description' => $description];
     }
 
+    public function getContactNames(PmodWorkItem $workItem): array
+    {
+        return [];
+    }
+
     public function getGatewayHold(PmodWorkItem $workItem): array
     {
         return ['on_hold' => false, 'reason' => null];

@@ -11,6 +11,7 @@ use Cmd\Reports\Pmod\Data\PmodResult;
 use Cmd\Reports\Pmod\Data\PmodWorkItem;
 use Cmd\Reports\Pmod\Enums\PmodActionType;
 use Cmd\Reports\Pmod\Support\PmodBusinessDateResolver;
+use Cmd\Reports\Pmod\Support\PmodCreditorStatement;
 
 final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
 {
@@ -135,6 +136,8 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
             }
         }
 
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, true);
+
         $noteLines = [
             'Add Creditor and Increase Payment Request:',
             'Request Status: ' . (empty($updateErrors) ? 'Successful' : 'Partial — see errors'),
@@ -146,13 +149,18 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
             'Balance: $' . number_format((float) ($creditorChange['balance'] ?? 0), 2),
             'New Monthly Payment: $' . number_format((float) $newPaymentAmount, 2),
             'Drafts Updated: ' . count($updateResults),
+            $statement['line'],
             'User: ' . ($workItem->requestedBy ?? 'Client'),
         ];
 
-        $this->gateway->createContactNote($workItem, implode("\n", $noteLines));
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter($noteLines)));
 
         return new PmodResult(
-            status:   empty($updateErrors) ? 'updated' : 'captured_for_manual_review',
+            status:   match (true) {
+                !empty($updateErrors) => 'captured_for_manual_review',
+                $statement['filed'] === false => 'partial_update',
+                default => 'updated',
+            },
             message:  sprintf('Add Creditor and Increase Payment: debt created, %d draft(s) updated for contact [%s].', count($updateResults), $workItem->contactId),
             metadata: [
                 'action_type'    => $workItem->actionType->value,
@@ -162,6 +170,8 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
                 'drafts_updated' => count($updateResults),
                 'drafts_skipped_in_flight' => $skippedInFlight,
                 'update_errors'  => $updateErrors,
+                ...$statement['metadata'],
+                ...($statement['filed'] === false ? ['reason' => 'statement_not_filed'] : []),
             ],
         );
     }
@@ -169,17 +179,21 @@ final class AddCreditorAndIncreasePaymentAction implements PmodActionHandler
     /** @param array<string, mixed> $metadata */
     private function capture(PmodWorkItem $workItem, string $message, array $metadata): PmodResult
     {
-        $this->gateway->createContactNote($workItem, implode("\n", [
+        // Filed here too, so the person finishing the request has it.
+        $statement = PmodCreditorStatement::file($this->gateway, $workItem, $this->allowLiveDraftUpdates);
+
+        $this->gateway->createContactNote($workItem, implode("\n", array_filter([
             'PMOD Add Creditor and Increase Payment requires manual review.',
             'Reason: ' . $message,
             'Contact ID: ' . $workItem->contactId,
             'Requested By: ' . $workItem->requestedBy,
-        ]));
+            $statement['line'],
+        ])));
 
         return new PmodResult(
             status:   'captured_for_manual_review',
             message:  $message,
-            metadata: [...$metadata, 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
+            metadata: [...$metadata, ...$statement['metadata'], 'action_type' => $workItem->actionType->value, 'contact_id' => $workItem->contactId],
         );
     }
 }

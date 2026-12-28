@@ -113,6 +113,11 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway, PmodTaskGa
      */
     public array $callOrder = [];
 
+    /** @var list<array{first_name: string, last_name: string}> */
+    public array $contactNames = [['first_name' => 'John', 'last_name' => 'Doe'], ['first_name' => 'Jane', 'last_name' => 'Doe']];
+
+    public ?string $getContactNamesException = null;
+
     /** @var array{on_hold: bool, reason: ?string} */
     public array $gatewayHold = ['on_hold' => false, 'reason' => null];
 
@@ -280,6 +285,15 @@ final class FakePmodExecutionGateway implements PmodExecutionGateway, PmodTaskGa
         }
 
         return ['document_id' => 'doc-' . count($this->documentUploads), 'status' => 'uploaded'];
+    }
+
+    public function getContactNames(PmodWorkItem $workItem): array
+    {
+        if ($this->getContactNamesException !== null) {
+            throw new RuntimeException($this->getContactNamesException);
+        }
+
+        return $this->contactNames;
     }
 
     public function getGatewayHold(PmodWorkItem $workItem): array

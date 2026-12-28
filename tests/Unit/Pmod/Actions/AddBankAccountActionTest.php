@@ -19,6 +19,7 @@ final class AddBankAccountActionTest extends TestCase
             'routing_number' => '021000021',
             'account_type'   => 'checking',
             'bank_name'      => 'Test Bank',
+            'account_holder_name' => 'John Doe',
         ];
     }
 
@@ -199,6 +200,58 @@ final class AddBankAccountActionTest extends TestCase
         self::assertCount(0, $gateway->bankAccountCalls);
     }
 
+    // --- Whose account it is ---
+
+    public function test_sends_an_account_in_another_name_to_a_person(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $banking = ['account_holder_name' => 'Mark Smith'] + $this->validBanking();
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('account_holder_name_mismatch', $result->metadata['reason']);
+        self::assertSame([], $gateway->callOrder);
+        self::assertStringContainsString('Name on Account: Mark Smith', $gateway->notes[0]['content']);
+        self::assertStringContainsString('Routing Number: ***0021', $gateway->notes[0]['content']);
+        self::assertStringContainsString('Account Number: ***6789', $gateway->notes[0]['content']);
+        self::assertStringNotContainsString('123456789', $gateway->notes[0]['content']);
+        self::assertStringNotContainsString('021000021', $gateway->notes[0]['content']);
+    }
+
+    public function test_accepts_the_co_applicants_account(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $banking = ['account_holder_name' => 'JANE A DOE'] + $this->validBanking();
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
+
+        self::assertSame('updated', $result->status);
+    }
+
+    public function test_captures_when_the_name_on_the_account_is_missing(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $banking = ['account_holder_name' => ' '] + $this->validBanking();
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
+
+        self::assertSame('missing_account_holder_name', $result->metadata['reason']);
+        self::assertSame([], $gateway->callOrder);
+    }
+
+    public function test_changes_nothing_when_the_name_cannot_be_checked(): void
+    {
+        $gateway = new FakePmodExecutionGateway();
+        $gateway->getContactNamesException = 'Forth is down';
+
+        $result = (new AddBankAccountAction($gateway, true))->handle($this->makeWorkItem($this->request()));
+
+        self::assertSame('captured_for_manual_review', $result->status);
+        self::assertSame('account_holder_check_failed', $result->metadata['reason']);
+        self::assertSame([], $gateway->callOrder);
+    }
+
     // --- Unit: happy path ---
 
     public function test_uploads_the_authorization_then_changes_the_bank_account(): void
@@ -250,6 +303,7 @@ final class AddBankAccountActionTest extends TestCase
         $gateway = new FakePmodExecutionGateway();
         $action  = new AddBankAccountAction($gateway, true);
         $banking = array_merge($this->validBanking(), ['name_on_account' => 'Jane Doe']);
+        unset($banking['account_holder_name']);
 
         $action->handle($this->makeWorkItem($this->request(['bankingUpdate' => $banking])));
 

@@ -1361,6 +1361,39 @@ final class ForthPayPmodExecutionGateway implements PmodExecutionGateway, PmodCr
         return $data;
     }
 
+    public function getContactNames(PmodWorkItem $workItem): array
+    {
+        $client = $this->readContact($workItem, $workItem->contactId);
+        if ($client === null) {
+            throw new \RuntimeException('Failed to read the client\'s name');
+        }
+
+        $coApplicantId = $client['linked_coapp']['id'] ?? null;
+        $coApplicant = is_scalar($coApplicantId) && ctype_digit((string) $coApplicantId) && (int) $coApplicantId > 0
+            ? $this->readContact($workItem, (string) $coApplicantId)
+            : null;
+
+        return array_map(static fn (array $contact): array => [
+            'first_name' => (string) ($contact['first_name'] ?? ''),
+            'last_name'  => (string) ($contact['last_name'] ?? ''),
+        ], array_values(array_filter([$client, $coApplicant])));
+    }
+
+    /** @return array<string, mixed>|null */
+    private function readContact(PmodWorkItem $workItem, string $contactId): ?array
+    {
+        $response = $this->crmClient($workItem->tenantId)->get("/contacts/{$contactId}");
+        $contact = $response->json('response');
+
+        if (!$response->successful() || !is_array($contact)) {
+            Log::error('PMOD: Failed to read a contact', ['contact_id' => $contactId, 'status' => $response->status()]);
+
+            return null;
+        }
+
+        return $contact;
+    }
+
     public function getGatewayHold(PmodWorkItem $workItem): array
     {
         // Forth Pay's client id is the CRM contact id, and the hold is inside dpg_hold. Clients who are

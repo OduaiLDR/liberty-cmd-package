@@ -155,6 +155,28 @@ final class PmodWorkItemFactoryTest extends TestCase
         self::assertSame('021000021', $workItem->bankingUpdate['routing_number']);
     }
 
+    public function test_it_reads_the_statement_nested_in_the_creditor_block(): void
+    {
+        $workItem = PmodWorkItemFactory::fromWebhookPayload(
+            normalizedPayload: [
+                'action' => 'Add Creditor and Extend Program',
+                'requested_by' => 'Client',
+                'customer_id' => '123',
+                'creditor_change' => [
+                    'creditor_name' => 'Chase Visa',
+                    'attachments' => [['file_name' => 'chase.pdf', 'content_type' => 'application/pdf', 'content_base64' => 'QUJD']],
+                ],
+            ],
+            rawPayload: [],
+            tenantId: 'ldr',
+            idempotencyKey: 'idem-creditor',
+        );
+
+        self::assertSame([['file_name' => 'chase.pdf', 'content_type' => 'application/pdf', 'content_base64' => 'QUJD']], $workItem->attachments);
+        self::assertArrayNotHasKey('attachments', $workItem->creditorChange);
+        self::assertSame('Chase Visa', $workItem->creditorChange['creditor_name']);
+    }
+
     public function test_it_accepts_top_level_attachments_and_drops_items_without_content(): void
     {
         $workItem = PmodWorkItemFactory::fromWebhookPayload(
