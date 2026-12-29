@@ -1226,7 +1226,13 @@ test('a screened export cannot ask for more rows than the configured limit', fun
         ->and(ProspectListFields::catalog()['tcpa_max_export_rows'])->toBe(10_000);
 
     config(['prospect-list-builder.tcpa_scrub.max_export_rows' => 0]);
-    expect(TcpaLitigatorScrubber::maxExportRows())->toBe(200_000);
+    expect(TcpaLitigatorScrubber::maxExportRows())->toBe(700_000);
+
+    // The largest file the runner allows by default still gets its report.
+    $defaults = require __DIR__.'/../../config/prospect-list-builder.php';
+    expect($defaults['tcpa_scrub']['max_export_rows'])->toBe(700_000)
+        ->and($defaults['step_rows'])->toBe(200_000)
+        ->and(ProspectListRepository::HISTORY_MAX_ROWS)->toBeGreaterThanOrEqual($defaults['tcpa_scrub']['max_export_rows']);
 });
 
 test('List Builder runs and locks keep their own tables, so clearing the app cache on a deploy leaves them', function (): void {
@@ -2695,6 +2701,104 @@ test('one step may read enough people to fill a screened file where about half t
         ->and(BuildProspectList::readCap(9_000, 10_000))->toBe(22_500)
         ->and(BuildProspectList::readCap(200_000, 10_000))->toBe(200_000)
         ->and(BuildProspectList::readCap(10_000, null))->toBe(25_000);
+});
+
+/**
+ * Makes one screened file with every step it needs, one after the other as the queue runs them.
+ *
+ * @param list<string> $listed the numbers the vendor finds listed
+ * @return array{steps: list<int>, files: array<string, string>, screened: list<string>, run: array<string, mixed>, key: string} the rows in the file after each step, the stored files, the numbers sent to the vendor, the finished run
+ */
+function makeFileInSteps(ProspectListRepository $prospects, int $rows, ?int $rowsPerFile, array $listed): array
+{
+    $screened = [];
+    $http = new HttpFactory();
+    $http->preventStrayRequests()->fake(['https://api.tcpalitigatorlist.com/scrub/phones/' => static function ($request) use (&$screened, $listed) {
+        $phones = json_decode($request->data()['phones'], true, flags: JSON_THROW_ON_ERROR);
+        $screened = [...$screened, ...$phones];
+
+        return HttpFactory::response(['results' => array_map(static fn (string $phone): array => in_array($phone, $listed, true)
+            ? ['phone_number' => $phone, 'clean' => 0, 'status_array' => ['federal_dnc']]
+            : ['phone_number' => $phone, 'clean' => 1], $phones)]);
+    }]);
+    Container::getInstance()->instance(TcpaLitigatorScrubber::class, new TcpaLitigatorScrubber($http));
+    $previousApplication = Facade::getFacadeApplication();
+    Facade::setFacadeApplication(Container::getInstance());
+    Carbon::setTestNow(Carbon::parse('2026-12-10 10:00:00', 'America/Los_Angeles'));
+    try {
+        $files = [];
+        $dispatched = [];
+        [$cache] = stepJobFixtures($files, $dispatched);
+        $key = ProspectListRuns::key('lendingtower', 'actor', 'export');
+        $columns = ['campaign_id', 'phone'];
+        ProspectListExports::start($key, 'export', 'lendingtower', 'actor', ['recent_first' => true], $columns, $rows, $rowsPerFile);
+        $cache->put($key, ['id' => 'export', 'kind' => 'export', 'status' => 'pending', 'campaign' => null]);
+        $dispatched[] = new BuildProspectList($key, 'lendingtower', 'actor', 'export', ['recent_first' => true], $columns, '2026-12-10', $rows, true, $rowsPerFile);
+        $steps = [];
+        for ($step = 0; isset($dispatched[$step]) && $step < 30; $step++) {
+            $dispatched[$step]->handle($prospects);
+            $steps[] = (int) ProspectListExports::forKey($key)->rows_written;
+        }
+
+        return ['steps' => $steps, 'files' => $files, 'screened' => $screened, 'run' => $cache->get($key), 'key' => $key];
+    } finally {
+        Carbon::setTestNow();
+        foreach (['cache', 'filesystem', 'log'] as $accessor) {
+            Facade::clearResolvedInstance($accessor);
+        }
+        Facade::setFacadeApplication($previousApplication);
+        Mockery::close();
+    }
+}
+
+test('a large file is made in steps of a set number of rows, with the same people as in one step and no number screened twice', function (bool $netNewFirst, ?int $rowsPerFile, array $steps, array $partRows): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => true, 'prospect-list-builder.net_new_first' => $netNewFirst,
+        'prospect-list-builder.step_rows' => 3,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'user', 'password' => 'secret', 'federal_dnc_area_codes' => 'all']]);
+    // Two of the ten people drop on the DNC list; one more person takes the place of one of them.
+    $listed = ['5550010400', '5550010800'];
+    $made = makeFileInSteps(prospectsReadTwoAtATime($this->connection), 9, $rowsPerFile, $listed);
+
+    // The same file made in one step, for the people and their order.
+    $this->connection->table('TblProspects')->update(['Latest_Export_Date' => null, 'Last_SMS_Date' => null]);
+    $this->connection->table('TblProspects')->where('PK', '>', 100)->delete();
+    $this->connection->table('TblTUData')->where('PK', '>', 1000)->delete();
+    foreach (['prospect_list_exports', 'prospect_list_export_files'] as $table) {
+        $this->connection->table($table)->delete();
+    }
+    config(['prospect-list-builder.step_rows' => 0]);
+    $whole = makeFileInSteps(prospectsReadTwoAtATime($this->connection), 9, null, $listed);
+    $phones = static fn (string $csv): array => array_column(array_slice(storedCsv($csv), 1), 1);
+    $wholePhones = $phones($whole['files'][ProspectListRuns::artifact($whole['key'])]);
+    expect($whole['steps'])->toBe([9])->and($wholePhones)->toHaveCount(9);
+
+    $parts = $rowsPerFile === null
+        ? [$made['files'][ProspectListRuns::artifact($made['key'])]]
+        : array_map(static fn (int $part): string => $made['files'][ProspectListRuns::artifact($made['key'], $part)], range(1, count($partRows)));
+    $report = $made['run']['export_summary']['report'];
+    expect($made['steps'])->toBe($steps)
+        ->and(array_map(static fn (string $csv): int => count($phones($csv)), $parts))->toBe($partRows)
+        ->and(array_merge(...array_map($phones, $parts)))->toBe($wholePhones)
+        ->and($made['screened'])->toBe(array_values(array_unique($made['screened'])))
+        ->and($made['screened'])->toEqualCanonicalizing($whole['screened'])
+        ->and($made['run'])->toMatchArray(['status' => 'completed', 'count' => 9, 'file_count' => count($partRows)])
+        ->and($made['run']['export_summary'])->not->toHaveKey('stopped_early')
+        // One report for the whole file, the same as when it is made in one step.
+        ->and($report)->toBe($whole['run']['export_summary']['report'])
+        ->and([$report['net_new'] + $report['non_net_new'], $report['dnc_drop_offs']])->toBe([9, 2]);
+})->with(['net new first' => [true], 'newest first, as live' => [false]])->with([
+    'one file' => [null, [3, 6, 9], [9]],
+    'files smaller than a step' => [2, [2, 4, 6, 8, 9], [2, 2, 2, 2, 1]],
+    'files larger than a step' => [4, [4, 8, 9], [4, 4, 1]],
+]);
+
+test('a file is not cut into steps when no next step can follow it', function (): void {
+    config(['prospect-list-builder.disk' => 'fixture', 'prospect-list-builder.stamp_exports' => false, 'prospect-list-builder.step_rows' => 3,
+        'prospect-list-builder.tcpa_scrub' => ['enabled' => true, 'username' => 'user', 'password' => 'secret']]);
+    $made = makeFileInSteps(prospectsReadTwoAtATime($this->connection), 9, null, []);
+    expect($made['steps'])->toBe([9])
+        ->and($made['run'])->toMatchArray(['status' => 'completed', 'count' => 9])
+        ->and($made['run']['export_summary'])->not->toHaveKey('stopped_early');
 });
 
 /**

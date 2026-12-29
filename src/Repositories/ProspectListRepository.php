@@ -21,8 +21,11 @@ class ProspectListRepository extends SqlSrvRepository
 {
     private const EXPORT_BATCH_SIZE = 2000;
 
-    /** The TU history (first and last TU file) is looked up for exports up to this size: about 2.5 ms a person. */
-    public const HISTORY_MAX_ROWS = 200_000;
+    /**
+     * The TU history (first and last TU file) is looked up for exports up to this size: about 2.5 ms a person. A larger
+     * file has no report, so this is never below the most rows an export can ask for (prospect-list-builder.php).
+     */
+    public const HISTORY_MAX_ROWS = 700_000;
 
     /** How many people of the newest TU file are checked for net new before the rest of the list is used. */
     private const NET_NEW_WINDOW_MAX_ROWS = 300_000;

@@ -180,6 +180,7 @@ final class BuildProspectList implements ShouldQueue
         }
         // Jobs already queued before this change have no requested size.
         $target = $this->rowLimit ?? 10_000;
+        $stepRows = $this->stepRows($target, $stamp);
         $readCap = self::readCap($target, $scrubber === null ? null : TcpaLitigatorScrubber::maxExportRows());
         $offered = 0;
         // Every step of one request reads in the same order: by the rows asked in all, not by what is still missing.
@@ -232,7 +233,7 @@ final class BuildProspectList implements ShouldQueue
                 throw new RuntimeException('Unable to track prospect list history.');
             }
             try {
-                $prospects->eachBatch($this->filters, $queryColumns, $asOf, $target,
+                $prospects->eachBatch($this->filters, $queryColumns, $asOf, $stepRows,
                     function (Collection $rows) use ($columns, $queryColumns, $definitions, $stateIndex, $files, $idStream, $scrubber, $campaign, $mobileIndex, $prospects, $readCap, $report, $readUntil, $rowsBefore, $history, $since, $withMailerIds, $mailerAfter, $listedMemory, $stampedOn, &$mailerIds, &$seconds, &$offered, &$scrubSummary, &$count, &$present, &$states, &$invalidMobile, &$existingContacts, &$stoppedEarly): int|false {
                         if ($offered >= $readCap) {
                             return false;
@@ -335,6 +336,10 @@ final class BuildProspectList implements ShouldQueue
                     'export_key' => $this->key, 'rows' => $rowsBefore + $count, 'row_limit' => $requested, 'reason' => $stoppedEarly,
                     'error' => $error::class, 'code' => $error->getCode(),
                 ]);
+            }
+            if ($stoppedEarly === null && $count >= $stepRows && $count < $target) {
+                // The step made all its rows and the file needs more: from here on it is a step that reached its time limit.
+                $stoppedEarly = 'time_limit';
             }
             $read = $since($started);
             $start = hrtime(true);
@@ -460,6 +465,27 @@ final class BuildProspectList implements ShouldQueue
         $cap = $target + max(2_000, intdiv($target * 3, 2));
 
         return $maxScreened === null ? $cap : max($target, min($cap, intdiv($maxScreened * 5, 2)));
+    }
+
+    /**
+     * How many of the $missing rows this step makes. A large file is made in steps of the same size as the largest file
+     * made in one go before (200,000 rows, Dec 17, 2026): the people of a step are marked as sent in one transaction, and
+     * when that or the upload fails only this step's rows and their vendor credits are lost, not the whole file's. A
+     * split file's step ends where one of its files is full, so every file but the last has the rows asked for.
+     */
+    private function stepRows(int $missing, bool $stamp): int
+    {
+        $step = (int) config('prospect-list-builder.step_rows', 200_000);
+        // Without export history no next step can follow, and a newest mailed pull reads its list from the start in every step.
+        if ($step <= 0 || ! $stamp || ! empty($this->filters['fresh_mailed'])) {
+            return $missing;
+        }
+        $rowsPerFile = $this->rowsPerFile ?? null;
+        if ($rowsPerFile !== null) {
+            $step = max(1, intdiv($step, $rowsPerFile)) * $rowsPerFile;
+        }
+
+        return min($missing, $step);
     }
 
     /**

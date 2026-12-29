@@ -26,6 +26,9 @@ return [
     // A file's personal loan amount is at most this many dollars (Sam, Dec 17, 2026: "we cap the personal loan amount
     // to $100k from now on"). 0 = no cap.
     'max_loan_amount' => (int) env('PROSPECT_LIST_BUILDER_MAX_LOAN_AMOUNT', 100000),
+    // A file with more rows than this is made in steps of this many, each saved and marked as sent before the next one
+    // starts, all in the same file. 0 = a step ends only at its time limit.
+    'step_rows' => (int) env('PROSPECT_LIST_BUILDER_STEP_ROWS', 200000),
     'allow_exclusion_overrides' => (bool) env('PROSPECT_LIST_BUILDER_ALLOW_EXCLUSION_OVERRIDES', false),
     // Counts and exports are kept in their own cache table, so clearing the app cache on a deploy keeps them.
     'run_store' => env('PROSPECT_LIST_BUILDER_RUN_STORE', 'prospect-lists'),
@@ -36,7 +39,8 @@ return [
         // Federal DNC needs the company's own registry access (SAN) for each area code it calls.
         // Empty: off. "all": every area code. Otherwise the paid area codes, comma separated.
         'federal_dnc_area_codes' => env('PROSPECT_LIST_BUILDER_FEDERAL_DNC_AREA_CODES', ''),
-        // Every screened number costs one vendor credit, so a screened export can ask for at most this many rows.
-        'max_export_rows' => (int) env('PROSPECT_LIST_BUILDER_TCPA_MAX_EXPORT_ROWS', 200000),
+        // Every screened number costs one vendor credit, so a screened export can ask for at most this many rows (200,000
+        // until Dec 29, 2026). A file screens about two numbers for every row it writes.
+        'max_export_rows' => (int) env('PROSPECT_LIST_BUILDER_TCPA_MAX_EXPORT_ROWS', 700000),
     ],
 ];

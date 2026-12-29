@@ -47,9 +47,9 @@ final class TcpaLitigatorScrubber
         if (! self::required()) {
             return null;
         }
-        $limit = (int) config('prospect-list-builder.tcpa_scrub.max_export_rows', 200_000);
+        $limit = (int) config('prospect-list-builder.tcpa_scrub.max_export_rows', 700_000);
 
-        return $limit > 0 ? $limit : 200_000;
+        return $limit > 0 ? $limit : 700_000;
     }
 
     /** @return array{rows: Collection, matched: int, invalid_phone: int, federal_dnc?: int, outside_area_codes?: int} */
